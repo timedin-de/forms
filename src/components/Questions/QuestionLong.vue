@@ -5,6 +5,7 @@
 
 <template>
 	<Question
+		ref="rootElement"
 		v-bind="questionProps"
 		:titlePlaceholder="answerType.titlePlaceholder"
 		:warningInvalid="answerType.warningInvalid"
@@ -13,8 +14,10 @@
 		<div class="question__content">
 			<textarea
 				ref="textarea"
-				:aria-labelledby="titleId"
-				:aria-describedby="description ? descriptionId : undefined"
+				:aria-labelledby="readOnly ? titleId : undefined"
+				:aria-describedby="
+					readOnly && description ? descriptionId : undefined
+				"
 				:aria-errormessage="hasError ? errorId : undefined"
 				:aria-invalid="hasError ? 'true' : undefined"
 				:placeholder="submissionInputPlaceholder"
@@ -28,8 +31,7 @@
 				:name="name || undefined"
 				@invalid.prevent="validate"
 				@input="onInput"
-				@keypress="autoSizeText"
-				@keydown.ctrl.enter="onKeydownCtrlEnter" />
+				@keypress="autoSizeText" />
 		</div>
 		<template #insert>
 			<slot name="insert" />
@@ -55,11 +57,12 @@ export default defineComponent({
 	},
 
 	props: QUESTION_PROPS,
-	emits: [...QUESTION_EMITS, 'update:values', 'keydown'],
+	emits: [...QUESTION_EMITS, 'update:values'],
 
 	setup(props, { emit }) {
 		const textarea = ref<HTMLTextAreaElement | null>(null)
-		const question = useQuestion(props, { emit })
+		const rootElement = ref<{ $el?: HTMLElement } | null>(null)
+		const question = useQuestion(props, { emit, rootElement })
 		const values = computed(() => {
 			return props.values as Array<
 				string | number | readonly string[] | null | undefined
@@ -121,19 +124,15 @@ export default defineComponent({
 			emit('update:values', [field.value])
 		}
 
-		const onKeydownCtrlEnter = (event: KeyboardEvent): void => {
-			emit('keydown', event)
-		}
-
 		return {
 			...question,
+			rootElement,
 			textarea,
 			submissionInputPlaceholder,
 			textareaValue,
 			autoSizeText,
 			validate,
 			onInput,
-			onKeydownCtrlEnter,
 		}
 	},
 })

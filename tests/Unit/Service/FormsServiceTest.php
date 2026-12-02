@@ -46,9 +46,10 @@ use OCA\Forms\Service\CirclesService;
 use OCA\Forms\Service\ConfigService;
 use OCA\Forms\Service\ConfirmationEmailService;
 use OCA\Forms\Service\FormsService;
+use OCA\Forms\Tests\Unit\UserFolderMockTrait;
 use OCP\AppFramework\Db\DoesNotExistException;
+use OCP\AppFramework\OCS\OCSForbiddenException;
 use OCP\EventDispatcher\IEventDispatcher;
-use OCP\Files\Folder;
 use OCP\Files\IFilenameValidator;
 use OCP\Files\IRootFolder;
 use OCP\Files\NotFoundException;
@@ -66,6 +67,7 @@ use Psr\Log\LoggerInterface;
 use Test\TestCase;
 
 class FormsServiceTest extends TestCase {
+	use UserFolderMockTrait;
 
 	private FormsService $formsService;
 	private ActivityManager|MockObject $activityManager;
@@ -197,6 +199,7 @@ class FormsServiceTest extends TestCase {
 					'showToAllUsers' => false,
 				],
 				'expires' => 0,
+				'opens' => 0,
 				'isAnonymous' => false,
 				'submitMultiple' => true,
 				'showExpiration' => false,
@@ -290,6 +293,7 @@ class FormsServiceTest extends TestCase {
 			'showToAllUsers' => false,
 		]);
 		$form->setExpires(0);
+		$form->setOpens(0);
 		$form->setIsAnonymous(false);
 		$form->setSubmitMultiple(true);
 		$form->setShowExpiration(false);
@@ -342,8 +346,8 @@ class FormsServiceTest extends TestCase {
 		$option2->setQuestionId(1);
 		$option2->setText('Option 2');
 		$this->optionMapper->expects($this->any())
-			->method('findByQuestion')
-			->with(1)
+			->method('findByQuestions')
+			->with([1, 2])
 			->willReturn([$option1, $option2]);
 
 		$share = new Share();
@@ -375,6 +379,7 @@ class FormsServiceTest extends TestCase {
 				'hash' => 'abcdefg',
 				'title' => 'Form 1',
 				'expires' => 0,
+				'opens' => 0,
 				'lastUpdated' => 123456789,
 				'permissions' => Constants::PERMISSION_ALL,
 				'submissionCount' => 123,
@@ -397,15 +402,16 @@ class FormsServiceTest extends TestCase {
 		$form->setTitle('Form 1');
 		$form->setOwnerId('currentUser');
 		$form->setExpires(0);
+		$form->setOpens(0);
 		$form->setLastUpdated(123456789);
 
 		$this->submissionMapper->expects($this->once())
-			->method('countSubmissions')
-			->with(42)
-			->willReturn(123);
+			->method('countSubmissionsByForms')
+			->with([42])
+			->willReturn([42 => 123]);
 
 		// Run the test
-		$this->assertEquals($expected, $this->formsService->getPartialFormArray($form));
+		$this->assertEquals($expected, $this->formsService->getPartialFormArrays([$form])[0]);
 	}
 
 	public static function dataGetPartialFormShared() {
@@ -415,6 +421,7 @@ class FormsServiceTest extends TestCase {
 				'hash' => 'abcdefg',
 				'title' => 'Form 1',
 				'expires' => 0,
+				'opens' => 0,
 				'lastUpdated' => 123456789,
 				'permissions' => ['results', 'submit'],
 				'submissionCount' => 123,
@@ -439,6 +446,7 @@ class FormsServiceTest extends TestCase {
 		$form->setTitle('Form 1');
 		$form->setOwnerId('otherUser');
 		$form->setExpires(0);
+		$form->setOpens(0);
 		$form->setLastUpdated(123456789);
 
 		$share = new Share();
@@ -453,12 +461,149 @@ class FormsServiceTest extends TestCase {
 			->willReturn([$share]);
 
 		$this->submissionMapper->expects($this->once())
-			->method('countSubmissions')
-			->with(42)
-			->willReturn(123);
+			->method('countSubmissionsByForms')
+			->with([42])
+			->willReturn([42 => 123]);
 
 		// Run the test
-		$this->assertEquals($expected, $this->formsService->getPartialFormArray($form));
+		$this->assertEquals($expected, $this->formsService->getPartialFormArrays([$form])[0]);
+	}
+
+	/**
+	 * Shared users without results permission get the count of their own
+	 * submissions and the `results` permission appended once they submitted.
+	 */
+	public function testGetPartialFormSharedUserSubmissions() {
+		$expected = [
+			'id' => 42,
+			'hash' => 'abcdefg',
+			'title' => 'Form 1',
+			'expires' => 0,
+			'opens' => 0,
+			'lastUpdated' => 123456789,
+			'permissions' => ['submit', 'results'],
+			'submissionCount' => 2,
+			'state' => 0,
+			'partial' => true,
+			'lockedBy' => null,
+			'lockedUntil' => null,
+		];
+
+		$form = new Form();
+		$form->setId(42);
+		$form->setState(0);
+		$form->setHash('abcdefg');
+		$form->setTitle('Form 1');
+		$form->setOwnerId('otherUser');
+		$form->setExpires(0);
+		$form->setOpens(0);
+		$form->setLastUpdated(123456789);
+
+		$share = new Share();
+		$share->setFormId(42);
+		$share->setPermissions([Constants::PERMISSION_SUBMIT]);
+		$share->setShareType(IShare::TYPE_USER);
+		$share->setShareWith('currentUser');
+
+		$this->shareMapper->expects($this->any())
+			->method('findByForm')
+			->with(42)
+			->willReturn([$share]);
+
+		$this->submissionMapper->expects($this->exactly(2))
+			->method('countSubmissionsByForms')
+			->willReturnCallback(function (array $formIds, ?string $userId = null): array {
+				if ($userId === null) {
+					$this->assertSame([], $formIds);
+					return [];
+				}
+				$this->assertSame([42], $formIds);
+				$this->assertSame('currentUser', $userId);
+				return [42 => 2];
+			});
+
+		$this->assertEquals($expected, $this->formsService->getPartialFormArrays([$form])[0]);
+	}
+
+	/**
+	 * Submission counts for multiple forms are fetched with a single query per
+	 * permission bucket instead of one query per form.
+	 */
+	public function testGetPartialFormArraysCountsInBulk() {
+		$ownedForm = new Form();
+		$ownedForm->setId(42);
+		$ownedForm->setState(0);
+		$ownedForm->setHash('abcdefg');
+		$ownedForm->setTitle('Form 1');
+		$ownedForm->setOwnerId('currentUser');
+		$ownedForm->setExpires(0);
+		$ownedForm->setOpens(0);
+		$ownedForm->setLastUpdated(123456789);
+
+		$sharedForm = new Form();
+		$sharedForm->setId(43);
+		$sharedForm->setState(0);
+		$sharedForm->setHash('hijklmn');
+		$sharedForm->setTitle('Form 2');
+		$sharedForm->setOwnerId('otherUser');
+		$sharedForm->setExpires(0);
+		$sharedForm->setOpens(0);
+		$sharedForm->setLastUpdated(123456789);
+
+		$share = new Share();
+		$share->setFormId(43);
+		$share->setPermissions([Constants::PERMISSION_SUBMIT]);
+		$share->setShareType(IShare::TYPE_USER);
+		$share->setShareWith('currentUser');
+
+		$this->shareMapper->expects($this->any())
+			->method('findByForm')
+			->with(43)
+			->willReturn([$share]);
+
+		$this->submissionMapper->expects($this->exactly(2))
+			->method('countSubmissionsByForms')
+			->willReturnCallback(function (array $formIds, ?string $userId = null): array {
+				if ($userId === null) {
+					$this->assertSame([42], $formIds);
+					return [42 => 7];
+				}
+				$this->assertSame('currentUser', $userId);
+				$this->assertSame([43], $formIds);
+				return [];
+			});
+
+		$expected = [
+			[
+				'id' => 42,
+				'hash' => 'abcdefg',
+				'title' => 'Form 1',
+				'expires' => 0,
+				'opens' => 0,
+				'lastUpdated' => 123456789,
+				'permissions' => Constants::PERMISSION_ALL,
+				'partial' => true,
+				'state' => 0,
+				'lockedBy' => null,
+				'lockedUntil' => null,
+				'submissionCount' => 7,
+			],
+			[
+				'id' => 43,
+				'hash' => 'hijklmn',
+				'title' => 'Form 2',
+				'expires' => 0,
+				'opens' => 0,
+				'lastUpdated' => 123456789,
+				'permissions' => ['submit'],
+				'partial' => true,
+				'state' => 0,
+				'lockedBy' => null,
+				'lockedUntil' => null,
+			],
+		];
+
+		$this->assertEquals($expected, $this->formsService->getPartialFormArrays([$ownedForm, $sharedForm]));
 	}
 
 	public static function dataGetPublicForm() {
@@ -472,6 +617,7 @@ class FormsServiceTest extends TestCase {
 				'description' => 'Description Text',
 				'created' => 123456789,
 				'expires' => 0,
+				'opens' => 0,
 				'lastUpdated' => 123456789,
 				'isAnonymous' => false,
 				'submitMultiple' => true,
@@ -512,6 +658,7 @@ class FormsServiceTest extends TestCase {
 			'showToAllUsers' => false,
 		]);
 		$form->setExpires(0);
+		$form->setOpens(0);
 		$form->setLastUpdated(123456789);
 		$form->setIsAnonymous(false);
 		$form->setSubmitMultiple(true);
@@ -1112,6 +1259,115 @@ class FormsServiceTest extends TestCase {
 		$this->assertEquals($expected, $this->formsService->hasFormExpired($form));
 	}
 
+	public static function dataAreFormDatesValid() {
+		return [
+			'none set' => [0, 0, true],
+			'only opening date' => [1700000000, 0, true],
+			'only expiration date' => [0, 1700000000, true],
+			'opens before expiry' => [1700000000, 1700003600, true],
+			'opens at expiry' => [1700000000, 1700000000, false],
+			'opens after expiry' => [1700003600, 1700000000, false],
+			'negative opening date' => [-1, 0, false],
+			'negative expiration date' => [0, -1, false],
+		];
+	}
+
+	#[DataProvider('dataAreFormDatesValid')]
+	public function testAreFormDatesValid(int $opens, int $expires, bool $expected) {
+		$this->assertSame($expected, FormsService::areFormDatesValid($opens, $expires));
+	}
+
+	public static function dataHasFormOpened() {
+		return [
+			'hasOpened' => [time() - 3600, true],
+			'hasNotOpened' => [time() + 3600, false],
+			'noOpeningDate' => [0, true],
+		];
+	}
+
+	#[DataProvider('dataHasFormOpened')]
+	public function testHasFormOpened(int $opens, bool $expected) {
+		$form = new Form();
+		$form->setOpens($opens);
+
+		$this->assertEquals($expected, $this->formsService->hasFormOpened($form));
+	}
+
+	#[DataProvider('dataHasFormOpened')]
+	public function testLoadFormForSubmissionOpeningDate(int $opens, bool $canSubmit) {
+		$form = new Form();
+		$form->setId(42);
+		$form->setOwnerId('currentUser');
+		$form->setState(Constants::FORM_STATE_ACTIVE);
+		$form->setExpires(0);
+		$form->setOpens($opens);
+
+		$this->formMapper->expects($this->once())
+			->method('findById')
+			->with(42)
+			->willReturn($form);
+
+		if (!$canSubmit) {
+			$this->expectException(OCSForbiddenException::class);
+			$this->expectExceptionMessage('This form is not yet taking answers');
+		}
+
+		$this->assertSame($form, $this->formsService->loadFormForSubmission(42, ''));
+	}
+
+	public static function dataCanSeeQuestions() {
+		return [
+			'opened, submit permission' => [0, 'someOtherUser', ['submit'], true],
+			'not yet open, owner' => [time() + 3600, 'currentUser', [], true],
+			'not yet open, submit permission' => [time() + 3600, 'someOtherUser', ['submit'], false],
+			'not yet open, edit permission' => [time() + 3600, 'someOtherUser', ['submit', 'edit'], true],
+			'not yet open, results permission' => [time() + 3600, 'someOtherUser', ['submit', 'results'], true],
+		];
+	}
+
+	#[DataProvider('dataCanSeeQuestions')]
+	public function testCanSeeQuestions(int $opens, string $ownerId, array $permissions, bool $expected) {
+		$form = new Form();
+		$form->setId(42);
+		$form->setOwnerId($ownerId);
+		$form->setAccess(['permitAllUsers' => false, 'showToAllUsers' => false]);
+		$form->setOpens($opens);
+
+		$share = new Share();
+		$share->setFormId(42);
+		$share->setShareType(IShare::TYPE_USER);
+		$share->setShareWith('currentUser');
+		$share->setPermissions($permissions);
+		$this->shareMapper->method('findByForm')
+			->with(42)
+			->willReturn([$share]);
+
+		$this->assertSame($expected, $this->formsService->canSeeQuestions($form));
+	}
+
+	public function testGetFormHidesQuestionsBeforeOpening() {
+		$form = new Form();
+		$form->setId(42);
+		$form->setOwnerId('someOtherUser');
+		$form->setAccess(['permitAllUsers' => false, 'showToAllUsers' => false]);
+		$form->setExpires(0);
+		$form->setOpens(time() + 3600);
+		$form->setSubmitMultiple(true);
+
+		$share = new Share();
+		$share->setFormId(42);
+		$share->setShareType(IShare::TYPE_USER);
+		$share->setShareWith('currentUser');
+		$share->setPermissions(['submit']);
+		$this->shareMapper->method('findByForm')
+			->with(42)
+			->willReturn([$share]);
+
+		$this->questionMapper->expects($this->never())->method('findByForm');
+
+		$this->assertSame([], $this->formsService->getForm($form)['questions']);
+	}
+
 	public static function dataGetShareDisplayName() {
 		return [
 			'userShare' => [
@@ -1406,6 +1662,116 @@ class FormsServiceTest extends TestCase {
 
 	public static function dataAreExtraSettingsValid() {
 		return [
+			'jump: next to a question on a text question' => [
+				'extraSettings' => ['next' => 5],
+				'questionType' => Constants::ANSWER_TYPE_SHORT,
+				'expected' => true,
+			],
+			'jump: next to the end on a long text question' => [
+				'extraSettings' => ['next' => 'submit'],
+				'questionType' => Constants::ANSWER_TYPE_LONG,
+				'expected' => true,
+			],
+			'jump: next with an unknown word' => [
+				'extraSettings' => ['next' => 'end'],
+				'questionType' => Constants::ANSWER_TYPE_SHORT,
+				'expected' => false,
+			],
+			'jump: next with a negative id' => [
+				'extraSettings' => ['next' => -1],
+				'questionType' => Constants::ANSWER_TYPE_SHORT,
+				'expected' => false,
+			],
+			'jump: next as numeric string' => [
+				'extraSettings' => ['next' => '5'],
+				'questionType' => Constants::ANSWER_TYPE_SHORT,
+				'expected' => false,
+			],
+			'jump: next not offered on date questions' => [
+				'extraSettings' => ['next' => 5],
+				'questionType' => Constants::ANSWER_TYPE_DATE,
+				'expected' => false,
+			],
+			'jump: goTo per option and Other' => [
+				'extraSettings' => ['allowOtherAnswer' => true, 'goTo' => [['optionId' => 11, 'target' => 5], ['other' => true, 'target' => 'submit']]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => true,
+			],
+			'jump: goTo on a dropdown' => [
+				'extraSettings' => ['goTo' => [['optionId' => 11, 'target' => 5]]],
+				'questionType' => Constants::ANSWER_TYPE_DROPDOWN,
+				'expected' => true,
+			],
+			'jump: goTo for Other on a dropdown' => [
+				'extraSettings' => ['allowOtherAnswer' => true, 'goTo' => [['other' => true, 'target' => 5]]],
+				'questionType' => Constants::ANSWER_TYPE_DROPDOWN,
+				'expected' => false,
+			],
+			'jump: next not offered on radio questions' => [
+				'extraSettings' => ['goTo' => [['optionId' => 11, 'target' => 5]], 'next' => 6],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: next not offered on dropdowns' => [
+				'extraSettings' => ['next' => 6],
+				'questionType' => Constants::ANSWER_TYPE_DROPDOWN,
+				'expected' => false,
+			],
+			'jump: goTo not offered on text questions' => [
+				'extraSettings' => ['goTo' => [['optionId' => 11, 'target' => 5]]],
+				'questionType' => Constants::ANSWER_TYPE_SHORT,
+				'expected' => false,
+			],
+			'jump: goTo not offered on checkboxes' => [
+				'extraSettings' => ['goTo' => [['optionId' => 11, 'target' => 5]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLE,
+				'expected' => false,
+			],
+			'jump: goTo as object' => [
+				'extraSettings' => ['goTo' => ['a' => ['optionId' => 11, 'target' => 5]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: goTo entry without target' => [
+				'extraSettings' => ['goTo' => [['optionId' => 11]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: goTo entry with an extra key' => [
+				'extraSettings' => ['goTo' => [['optionId' => 11, 'target' => 5, 'foo' => 1]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: goTo entry with option id as string' => [
+				'extraSettings' => ['goTo' => [['optionId' => '11', 'target' => 5]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: goTo entry with other false' => [
+				'extraSettings' => ['goTo' => [['other' => false, 'target' => 5]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: goTo with a scalar entry' => [
+				'extraSettings' => ['goTo' => [5]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: two jumps for one option' => [
+				'extraSettings' => ['goTo' => [['optionId' => 11, 'target' => 5], ['optionId' => 11, 'target' => 6]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: two jumps for Other' => [
+				'extraSettings' => ['goTo' => [['other' => true, 'target' => 5], ['other' => true, 'target' => 6]]],
+				'questionType' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'expected' => false,
+			],
+			'jump: next on an empty regex short question' => [
+				'extraSettings' => ['validationType' => 'regex', 'validationRegex' => '', 'next' => 'end'],
+				'questionType' => Constants::ANSWER_TYPE_SHORT,
+				'expected' => false,
+			],
 			'empty-extra-settings' => [
 				'extraSettings' => [],
 				'questionType' => Constants::ANSWER_TYPE_LONG,
@@ -1625,6 +1991,21 @@ class FormsServiceTest extends TestCase {
 				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
 				'expected' => true
 			],
+			'grid-cell-type' => [
+				'extraSettings' => ['questionType' => Constants::ANSWER_GRID_TYPE_NUMBER],
+				'questionType' => Constants::ANSWER_TYPE_GRID,
+				'expected' => true
+			],
+			'grid-without-cell-type' => [
+				'extraSettings' => ['columns' => [], 'rows' => []],
+				'questionType' => Constants::ANSWER_TYPE_GRID,
+				'expected' => true
+			],
+			'grid-unknown-cell-type' => [
+				'extraSettings' => ['questionType' => 'rating'],
+				'questionType' => Constants::ANSWER_TYPE_GRID,
+				'expected' => false
+			],
 			'invalid-linearscale-settings' => [
 				'extraSettings' => [
 					'optionsLowest' => 1,
@@ -1644,6 +2025,143 @@ class FormsServiceTest extends TestCase {
 				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
 				'expected' => false
 			],
+			'linearscale-unknown-subtype' => [
+				'extraSettings' => ['questionType' => 'stars'],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'linearscale-subtype-not-a-string' => [
+				'extraSettings' => ['questionType' => null],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-default-settings' => [
+				'extraSettings' => ['questionType' => 'rating'],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => true
+			],
+			'rating-valid-settings' => [
+				'extraSettings' => [
+					'questionType' => 'rating',
+					'optionsLowest' => 1,
+					'optionsHighest' => 10,
+					'ratingIcon' => 'heart',
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => true
+			],
+			'rating-default-icon' => [
+				'extraSettings' => ['questionType' => 'rating', 'ratingIcon' => null],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => true
+			],
+			'rating-starting-at-zero' => [
+				'extraSettings' => ['questionType' => 'rating', 'optionsLowest' => 0],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-top-above-limit' => [
+				'extraSettings' => ['questionType' => 'rating', 'optionsHighest' => 11],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-top-below-limit' => [
+				'extraSettings' => ['questionType' => 'rating', 'optionsHighest' => 1],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-unknown-icon' => [
+				'extraSettings' => ['questionType' => 'rating', 'ratingIcon' => 'smiley'],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-lowest-label' => [
+				'extraSettings' => ['questionType' => 'rating', 'optionsLabelLowest' => 'Poor'],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-highest-label' => [
+				'extraSettings' => ['questionType' => 'rating', 'optionsLabelHighest' => 'Great'],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-cleared-labels' => [
+				'extraSettings' => ['questionType' => 'rating', 'optionsLabelLowest' => null, 'optionsLabelHighest' => null],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => true
+			],
+			'rating-icon-without-rating-subtype' => [
+				'extraSettings' => ['ratingIcon' => 'star'],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'rating-icon-on-another-type' => [
+				'extraSettings' => ['ratingIcon' => 'star'],
+				'questionType' => Constants::ANSWER_TYPE_SHORT,
+				'expected' => false
+			],
+			'promoter-linearscale' => [
+				'extraSettings' => [
+					'questionType' => 'promoter',
+					'optionsLowest' => 0,
+					'optionsHighest' => 10,
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => true
+			],
+			'promoter-linearscale-with-labels' => [
+				'extraSettings' => [
+					'questionType' => 'promoter',
+					'optionsLowest' => 0,
+					'optionsHighest' => 10,
+					'optionsLabelLowest' => 'unlikely',
+					'optionsLabelHighest' => 'likely',
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => true
+			],
+			'promoter-linearscale-default-range' => [
+				'extraSettings' => [
+					'questionType' => 'promoter',
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'promoter-linearscale-1-10' => [
+				'extraSettings' => [
+					'questionType' => 'promoter',
+					'optionsLowest' => 1,
+					'optionsHighest' => 10,
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'promoter-linearscale-0-9' => [
+				'extraSettings' => [
+					'questionType' => 'promoter',
+					'optionsLowest' => 0,
+					'optionsHighest' => 9,
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'promoter-linearscale-range-cleared' => [
+				'extraSettings' => [
+					'questionType' => 'promoter',
+					'optionsLowest' => null,
+					'optionsHighest' => null,
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => false
+			],
+			'plain-linearscale-0-10' => [
+				'extraSettings' => [
+					'optionsLowest' => 0,
+					'optionsHighest' => 10,
+				],
+				'questionType' => Constants::ANSWER_TYPE_LINEARSCALE,
+				'expected' => true
+			],
 		];
 	}
 
@@ -1652,7 +2170,7 @@ class FormsServiceTest extends TestCase {
 		$form->setFileId(100);
 		$form->setOwnerId('user1');
 
-		$folder = $this->createMock(Folder::class);
+		$folder = $this->createUserFolderMock();
 		$folder->expects($this->once())
 			->method('getById')
 			->with(100)
@@ -1751,6 +2269,53 @@ class FormsServiceTest extends TestCase {
 		$questionEntity = $this->createMock(Question::class);
 		$questionEntity->method('read')->willReturn($data);
 		return $questionEntity;
+	}
+
+	public static function dataAreJumpsOfForm(): array {
+		return [
+			'targets of the form, a deleted one included' => [['next' => 2], true],
+			'the end of the form' => [['goTo' => [['other' => true, 'target' => 'submit']]], true],
+			'a question of another form' => [['next' => 9], false],
+			'a goTo target of another form' => [['goTo' => [['optionId' => 11, 'target' => 9]]], false],
+		];
+	}
+
+	#[DataProvider('dataAreJumpsOfForm')]
+	public function testAreJumpsOfForm(array $extraSettings, bool $expected): void {
+		$questions = [];
+		foreach ([[1, 1], [2, 0], [3, 2]] as [$id, $order]) {
+			$question = new Question();
+			$question->setId($id);
+			$question->setOrder($order);
+			$questions[] = $question;
+		}
+
+		$this->assertSame($expected, $this->formsService->areJumpsOfForm($extraSettings, $questions));
+	}
+
+	public static function dataRemoveJumpsOfMissingOptions(): array {
+		return [
+			'options of the question' => [['goTo' => [['optionId' => 11, 'target' => 3], ['other' => true, 'target' => 'submit']]], null],
+			'no jumps per option' => [['next' => 3], null],
+			'an option that no longer exists' => [
+				['allowOtherAnswer' => true, 'goTo' => [['optionId' => 13, 'target' => 3], ['optionId' => 11, 'target' => 'submit'], ['other' => true, 'target' => 3]]],
+				['allowOtherAnswer' => true, 'goTo' => [['optionId' => 11, 'target' => 'submit'], ['other' => true, 'target' => 3]]],
+			],
+			'an option of another question' => [['goTo' => [['optionId' => 12, 'target' => 3]]], ['goTo' => []]],
+		];
+	}
+
+	#[DataProvider('dataRemoveJumpsOfMissingOptions')]
+	public function testRemoveJumpsOfMissingOptions(array $extraSettings, ?array $expected): void {
+		$question = new Question();
+		$question->setId(1);
+		$question->setExtraSettings($extraSettings);
+		$option = new Option();
+		$option->setId(11);
+		$this->optionMapper->method('findByQuestion')->with(1)->willReturn([$option]);
+
+		$this->assertSame($expected !== null, $this->formsService->removeJumpsOfMissingOptions($question));
+		$this->assertSame($expected ?? $extraSettings, $question->getExtraSettings());
 	}
 
 }

@@ -27,14 +27,17 @@ namespace OCA\Forms;
  *   dateMax?: string|int,
  *   dateMin?: string|int,
  *   dateRange?: bool,
+ *   goTo?: list<array{optionId?: int, other?: bool, target: int|string}>,
  *   maxAllowedFilesCount?: int,
  *   maxFileSize?: int,
+ *   next?: int|string,
  *   optionsHighest?: 2|3|4|5|6|7|8|9|10,
  *   optionsLabelHighest?: string,
  *   optionsLabelLowest?: string,
  *   optionsLimitMax?: int,
  *   optionsLimitMin?: int,
  *   optionsLowest?: 0|1,
+ *   ratingIcon?: "star"|"heart"|"thumb",
  *   shuffleOptions?: bool,
  *   timeMax?: string,
  *   timeMin?: string,
@@ -44,8 +47,13 @@ namespace OCA\Forms;
  *   questionType?: string,
  * }
  *
- * @psalm-type FormsQuestionType = "dropdown"|"multiple"|"multiple_unique"|"date"|"time"|"short"|"long"|"file"|"datetime"|"grid"
- * @psalm-type FormsQuestionGridCellType = "checkbox"|"number"|"radio"
+ * @psalm-type FormsQuestionOrder = array{
+ *   order: int,
+ *   extraSettings?: FormsQuestionExtraSettings|\stdClass,
+ * }
+ *
+ * @psalm-type FormsQuestionType = "dropdown"|"multiple"|"multiple_unique"|"date"|"time"|"short"|"long"|"file"|"datetime"|"grid"|"linearscale"|"color"|"ranking"
+ * @psalm-type FormsQuestionSubtype = "checkbox"|"number"|"radio"|"rating"|"promoter"
  *
  * @psalm-type FormsQuestion = array{
  *   id: int,
@@ -106,6 +114,7 @@ namespace OCA\Forms;
  *   hash: string,
  *   title: string,
  *   expires: int,
+ *   opens: int,
  *   permissions: list<FormsPermission>,
  *   partial: true,
  *   state: int,
@@ -123,6 +132,7 @@ namespace OCA\Forms;
  *   created: int,
  *   access: FormsAccess,
  *   expires: int,
+ *   opens: int,
  *   fileFormat: ?string,
  *   fileId: ?int,
  *   filePath?: ?string,

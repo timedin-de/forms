@@ -87,8 +87,7 @@
 					:type="isUnique ? 'radio' : 'checkbox'"
 					:required="checkRequired"
 					@invalid.prevent="validate"
-					@update:modelValue="onChange"
-					@keydown.enter.exact.prevent="onKeydownEnter">
+					@update:modelValue="onChange">
 					{{ answer.text }}
 				</NcCheckboxRadioSwitch>
 				<div v-if="allowOtherAnswer" class="question__other-answer">
@@ -102,8 +101,7 @@
 						:required="checkRequired"
 						class="question__label"
 						@invalid.prevent="validate"
-						@update:modelValue="onChangeOther"
-						@keydown.enter.exact.prevent="onKeydownEnter">
+						@update:modelValue="onChangeOther">
 						{{ t('forms', 'Other:') }}
 					</NcCheckboxRadioSwitch>
 					<NcInputField
@@ -153,26 +151,48 @@
 						@focusNext="focusNextInput"
 						@moveUp="onOptionMoveUp(index, OptionType.Choice)"
 						@moveDown="onOptionMoveDown(index, OptionType.Choice)"
-						@tabbedOut="checkValidOption" />
+						@tabbedOut="checkValidOption">
+						<template v-if="jumps.showTargets && !answer.local" #default>
+							<JumpTargetSelect
+								:modelValue="
+									jumps.getTarget({ optionId: answer.id })
+								"
+								:options="jumps.targetOptions"
+								:ariaLabelCombobox="
+									jumps.getTargetLabel(answer.text)
+								"
+								@update:modelValue="
+									jumps.setTarget({ optionId: answer.id }, $event)
+								" />
+						</template>
+					</AnswerInput>
 				</TransitionGroup>
 			</Draggable>
-			<li
+			<div
 				v-if="allowOtherAnswer"
 				key="option-add-other"
-				class="question__item">
+				class="question__item question__item--other"
+				:class="{ 'question__item--with-target': jumps.showTargets }">
 				<NcIconSvgWrapper
 					:svg="pseudoIcon"
 					inline
 					class="question__item__pseudoInput" />
 				<input
 					:placeholder="t('forms', 'Other')"
+					:aria-label="t('forms', 'Other')"
 					class="question__input"
 					:disabled="!readOnly"
 					:maxlength="maxStringLengths.optionText"
 					minlength="1"
 					type="text"
 					:readonly="!readOnly" />
-			</li>
+				<JumpTargetSelect
+					v-if="jumps.showTargets"
+					:modelValue="jumps.getTarget({ other: true })"
+					:options="jumps.targetOptions"
+					:ariaLabelCombobox="jumps.getTargetLabel(t('forms', 'Other'))"
+					@update:modelValue="jumps.setTarget({ other: true }, $event)" />
+			</div>
 		</template>
 
 		<!-- Add multiple options modal -->
@@ -204,6 +224,7 @@ import NcInputField from '@nextcloud/vue/components/NcInputField'
 import NcLoadingIcon from '@nextcloud/vue/components/NcLoadingIcon'
 import OptionInputDialog from '../OptionInputDialog.vue'
 import AnswerInput from './AnswerInput.vue'
+import JumpTargetSelect from './JumpTargetSelect.vue'
 import Question from './Question.vue'
 import {
 	QUESTION_EMITS,
@@ -232,6 +253,7 @@ export default defineComponent({
 	components: {
 		AnswerInput,
 		Draggable,
+		JumpTargetSelect,
 		NcIconSvgWrapper,
 		NcActionButton,
 		NcActionCheckbox,
@@ -721,6 +743,27 @@ export default defineComponent({
 			margin-inline: -30px 14px !important;
 			margin-block-end: 0;
 		}
+	}
+}
+
+.question__item--other.question__item--with-target {
+	container-type: inline-size;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--default-grid-baseline);
+	padding-inline-end: calc(var(--clickable-area-large) - 2px);
+
+	.question__input {
+		flex: 1 1 0;
+		width: auto;
+		min-width: 0;
+		margin-inline-end: calc(-1 * var(--default-clickable-area)) !important;
+	}
+}
+
+@container (max-width: 480px) {
+	.question__item--other.question__item--with-target .question__input {
+		flex-basis: 100%;
 	}
 }
 

@@ -5,6 +5,7 @@
 
 <template>
 	<Question
+		ref="rootElement"
 		v-bind="questionProps"
 		:titlePlaceholder="answerType.titlePlaceholder"
 		:warningInvalid="answerType.warningInvalid"
@@ -13,8 +14,10 @@
 		<div class="question__content">
 			<input
 				ref="input"
-				:aria-labelledby="titleId"
-				:aria-describedby="description ? descriptionId : undefined"
+				:aria-labelledby="readOnly ? titleId : undefined"
+				:aria-describedby="
+					readOnly && description ? descriptionId : undefined
+				"
 				:aria-errormessage="hasError ? errorId : undefined"
 				:aria-invalid="hasError ? 'true' : undefined"
 				:placeholder="submissionInputPlaceholder"
@@ -29,8 +32,7 @@
 				:type="validationObject.inputType"
 				:step="validationObject.inputType === 'number' ? 'any' : undefined"
 				@invalid.prevent="validate"
-				@input="onInput"
-				@keydown.enter.exact.prevent="onKeydownEnter" />
+				@input="onInput" />
 			<NcActions
 				v-if="!readOnly"
 				:id="validationTypeMenuId"
@@ -82,7 +84,7 @@
 import IconRegex from '@material-symbols/svg-400/outlined/regular_expression.svg?raw'
 import { t } from '@nextcloud/l10n'
 import debounce from 'debounce'
-import { computed, defineComponent, ref } from 'vue'
+import { computed, defineComponent, onDeactivated, ref } from 'vue'
 import NcActionInput from '@nextcloud/vue/components/NcActionInput'
 import NcActionRadio from '@nextcloud/vue/components/NcActionRadio'
 import NcActions from '@nextcloud/vue/components/NcActions'
@@ -117,7 +119,8 @@ export default defineComponent({
 	emits: [...QUESTION_EMITS, 'update:values'],
 
 	setup(props, { emit }) {
-		const question = useQuestion(props, { emit })
+		const rootElement = ref<{ $el?: HTMLElement } | null>(null)
+		const question = useQuestion(props, { emit, rootElement })
 		const input = ref<HTMLInputElement | null>(null)
 		const regexInput = ref<{
 			$el: {
@@ -220,12 +223,17 @@ export default defineComponent({
 		const debounceValidate = debounce(async () => {
 			await validate()
 		}, INPUT_DEBOUNCE_MS)
+		onDeactivated(() => {
+			debounceValidate.clear()
+			input.value?.setCustomValidity('')
+		})
 
 		const onInput = (): void => {
 			const field = input.value
 			if (!field) {
 				return
 			}
+			field.setCustomValidity('')
 			emit('update:values', [field.value])
 			void debounceValidate()
 		}
@@ -299,6 +307,7 @@ export default defineComponent({
 
 		return {
 			...question,
+			rootElement,
 			IconRegex,
 			t,
 			validationTypes,

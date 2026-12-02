@@ -37,16 +37,12 @@ test.describe('Form settings', () => {
 		await page.getByRole('button', { name: /Share/ }).click()
 		const settingsTab = page.getByRole('tab', { name: /Settings/ })
 		await settingsTab.click()
-		await expect(
-			page.getByRole('checkbox', { name: /Close form/ }),
-		).toBeVisible()
+		await expect(page.getByRole('switch', { name: /Close form/ })).toBeVisible()
 	})
 
 	test('Closing a form blocks submissions', async ({ page, topBar }) => {
 		const saved = waitForApiResponse(page, 'PATCH')
-		await page
-			.getByRole('checkbox', { name: /Close form/ })
-			.click({ force: true })
+		await page.getByRole('switch', { name: /Close form/ }).click({ force: true })
 		await saved
 
 		await topBar.toggleView(FormsView.View)
@@ -67,21 +63,61 @@ test.describe('Form settings', () => {
 	}) => {
 		// Close the form
 		const closed = waitForApiResponse(page, 'PATCH')
-		await page
-			.getByRole('checkbox', { name: /Close form/ })
-			.click({ force: true })
+		await page.getByRole('switch', { name: /Close form/ }).click({ force: true })
 		await closed
 
 		// Reopen the form
 		const reopened = waitForApiResponse(page, 'PATCH')
-		await page
-			.getByRole('checkbox', { name: /Close form/ })
-			.click({ force: true })
+		await page.getByRole('switch', { name: /Close form/ }).click({ force: true })
 		await reopened
 
 		await topBar.toggleView(FormsView.View)
 
 		// Form should be accessible — questions visible and submit button present
+		await expect(submitView.submitButton).toBeVisible()
+	})
+
+	test('Opening date in the future blocks submissions', async ({
+		page,
+		topBar,
+		appNavigation,
+	}) => {
+		const saved = waitForApiResponse(page, 'PATCH')
+		await page
+			.getByRole('switch', { name: /Set opening date/ })
+			.click({ force: true })
+		await saved
+
+		await expect(appNavigation.getOwnForm(/Settings test form/)).toContainText(
+			/Opens in/,
+		)
+
+		await topBar.toggleView(FormsView.View)
+
+		const main = page.getByRole('main')
+		await expect(main.getByText('Form not yet open')).toBeVisible()
+		await expect(main.getByText(/This form will open on/)).toBeVisible()
+	})
+
+	test('Removing the opening date allows submissions', async ({
+		page,
+		topBar,
+		submitView,
+	}) => {
+		const set = waitForApiResponse(page, 'PATCH')
+		await page
+			.getByRole('switch', { name: /Set opening date/ })
+			.click({ force: true })
+		await set
+
+		const removed = waitForApiResponse(page, 'PATCH')
+		await page
+			.getByRole('switch', { name: /Set opening date/ })
+			.click({ force: true })
+		await removed
+
+		await topBar.toggleView(FormsView.View)
+
 		await expect(submitView.submitButton).toBeVisible()
 	})
 
@@ -91,7 +127,7 @@ test.describe('Form settings', () => {
 	}) => {
 		const saved = waitForApiResponse(page, 'PATCH')
 		await page
-			.getByRole('checkbox', { name: /Store responses anonymously/ })
+			.getByRole('switch', { name: /Store responses anonymously/ })
 			.click({ force: true })
 		await saved
 

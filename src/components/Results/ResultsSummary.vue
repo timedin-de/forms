@@ -12,6 +12,91 @@
 			{{ questionTypeLabel }}
 		</p>
 
+		<dl v-if="numericStats" class="question-summary__figures">
+			<div>
+				<dt>{{ t('forms', 'Answers') }}</dt>
+				<dd>{{ formatCount(numericStats.count) }}</dd>
+			</div>
+			<div>
+				<dt>{{ t('forms', 'Average') }}</dt>
+				<dd>{{ oneDecimal.format(numericStats.mean) }}</dd>
+			</div>
+			<div>
+				<dt>{{ t('forms', 'Median') }}</dt>
+				<dd>{{ formatCount(numericStats.median) }}</dd>
+			</div>
+			<div v-if="promoterBreakdown" class="question-summary__figures-promoter">
+				<dt>
+					{{ t('forms', 'Promoter score') }}
+					<span class="hidden-visually">
+						{{ t('forms', '(promoters − detractors)') }}
+					</span>
+				</dt>
+				<dd>
+					<bdi>{{ formatScore(promoterBreakdown.score) }}</bdi>
+				</dd>
+				<dd class="question-summary__figures-split" aria-hidden="true">
+					<span
+						v-for="group in promoterGroups"
+						v-show="promoterBreakdown.counts[group] > 0"
+						:key="group"
+						:class="`question-summary__figures-split--${group}`"
+						:style="{ flexGrow: promoterBreakdown.counts[group] }" />
+				</dd>
+				<dd class="question-summary__figures-detail">
+					{{
+						formatPromoterShares(
+							promoterBreakdown.detractors,
+							promoterBreakdown.passives,
+							promoterBreakdown.promoters,
+						)
+					}}
+				</dd>
+			</div>
+		</dl>
+
+		<div
+			v-if="ratingSummary"
+			class="question-summary__rating"
+			:style="{ '--rating-color': ratingSummary.icon.color }">
+			<p v-if="averageRating" class="question-summary__rating-average">
+				<span class="question-summary__rating-icons" aria-hidden="true">
+					<span class="question-summary__rating-icons-row">
+						<NcIconSvgWrapper
+							v-for="level in ratingSummary.highest"
+							:key="level"
+							:svg="ratingSummary.icon.outline"
+							:size="ratingSummary.iconSize"
+							inline />
+					</span>
+					<span
+						class="question-summary__rating-icons-row question-summary__rating-icons-row--filled"
+						:style="{ width: ratingSummary.fill }">
+						<NcIconSvgWrapper
+							v-for="level in ratingSummary.highest"
+							:key="level"
+							:svg="ratingSummary.icon.filled"
+							:size="ratingSummary.iconSize"
+							inline />
+					</span>
+				</span>
+				<span class="question-summary__rating-score" aria-hidden="true">
+					{{ ratingSummary.score }}
+				</span>
+				<span class="hidden-visually">{{ averageRating }}</span>
+			</p>
+			<p
+				class="question-summary__rating-count"
+				:aria-hidden="averageRating ? 'true' : undefined">
+				{{ ratingSummary.countText }}
+			</p>
+			<p
+				v-if="ratingSummary.outsideText"
+				class="question-summary__rating-count">
+				{{ ratingSummary.outsideText }}
+			</p>
+		</div>
+
 		<!-- Ranking questions: Borda count with average rank -->
 		<div v-if="question.type === 'ranking'" class="question-summary__statistic">
 			<p class="question-summary__ranking-description">
@@ -20,17 +105,17 @@
 						'forms',
 						'Ranked by Borda count: each 1st place receives {n} points, 2nd place {n1} points, and so on. Higher score means more preferred.',
 						{
-							n: (question.options ?? []).length,
-							n1: (question.options ?? []).length - 1,
+							n: formatCount((question.options ?? []).length),
+							n1: formatCount((question.options ?? []).length - 1),
 						},
 					)
 				}}
 			</p>
 			<ol>
 				<li v-for="option in rankingStats" :key="option.id">
-					<label>
+					<label :for="`option-${question.id}-${option.id}`">
 						<span class="question-summary__statistic-score">
-							{{ option.bordaTotal }}
+							{{ formatCount(option.bordaTotal) }}
 						</span>
 						<span class="question-summary__statistic-percentage">
 							({{
@@ -47,7 +132,11 @@
 							{{ option.text }}
 						</span>
 					</label>
-					<meter min="0" :max="maxBordaScore" :value="option.bordaTotal" />
+					<meter
+						:id="`option-${question.id}-${option.id}`"
+						min="0"
+						:max="maxBordaScore"
+						:value="option.bordaTotal" />
 				</li>
 			</ol>
 		</div>
@@ -58,9 +147,9 @@
 			class="question-summary__statistic">
 			<li v-for="option in questionOptions" :key="option.id">
 				<label :for="`option-${option.questionId}-${option.id}`">
-					{{ option.count }}
+					{{ formatCount(option.count) }}
 					<span class="question-summary__statistic-percentage">
-						({{ option.percentage }}%):
+						({{ formatPercent(option.percentage) }}):
 					</span>
 					<span
 						:class="{
@@ -96,9 +185,16 @@
 								v-if="
 									question.extraSettings?.questionType === 'radio'
 								">
-								{{ gridValue[row.id][column.id].answersCount }} ({{
-									gridValue[row.id][column.id].percentage
-								}}%)
+								{{
+									formatCount(
+										gridValue[row.id][column.id].answersCount,
+									)
+								}}
+								({{
+									formatPercent(
+										gridValue[row.id][column.id].percentage,
+									)
+								}})
 							</template>
 
 							<template
@@ -106,9 +202,16 @@
 									question.extraSettings?.questionType
 									=== 'checkbox'
 								">
-								{{ gridValue[row.id][column.id].answersCount }} ({{
-									gridValue[row.id][column.id].percentage
-								}}%)
+								{{
+									formatCount(
+										gridValue[row.id][column.id].answersCount,
+									)
+								}}
+								({{
+									formatPercent(
+										gridValue[row.id][column.id].percentage,
+									)
+								}})
 							</template>
 
 							<template
@@ -157,6 +260,7 @@
 
 <script lang="ts">
 import type { PropType } from 'vue'
+import type { RatingIcon } from '../../models/RatingIcons.ts'
 import type {
 	BordaRankStats,
 	FormsAnswer,
@@ -167,12 +271,82 @@ import type {
 } from '../../types/Entities.d.ts'
 
 import IconFile from '@material-symbols/svg-400/outlined/draft.svg?raw'
-import { t } from '@nextcloud/l10n'
+import { getCanonicalLocale, isRTL, n, t } from '@nextcloud/l10n'
 import { generateUrl } from '@nextcloud/router'
 import { computed, defineComponent } from 'vue'
 import NcIconSvgWrapper from '@nextcloud/vue/components/NcIconSvgWrapper'
 import answerTypes from '../../models/AnswerTypes.ts'
-import { GridCellType, OptionType } from '../../models/Constants.ts'
+import {
+	getLinearScaleDefaultLabels,
+	GridCellType,
+	LinearScaleType,
+	OptionType,
+} from '../../models/Constants.ts'
+import { getRatingIcon } from '../../models/RatingIcons.ts'
+
+const RATING_ICON_SIZE = 28
+/**
+ * Per rating icon, where to cut it, as a share of its width, so that it looks a quarter, half and three quarters filled
+ */
+const RATING_ICON_QUARTERS: Record<RatingIcon['id'], [number, number, number]> = {
+	star: [0.39, 0.5, 0.63],
+	heart: [0.35, 0.5, 0.65],
+	thumb: [0.43, 0.57, 0.73],
+}
+
+const locale = getCanonicalLocale()
+const formatCount = new Intl.NumberFormat(locale).format
+const oneDecimal = new Intl.NumberFormat(locale, {
+	minimumFractionDigits: 1,
+	maximumFractionDigits: 1,
+})
+const percent = new Intl.NumberFormat(locale, { style: 'percent' })
+const signedCount = new Intl.NumberFormat(locale, { signDisplay: 'exceptZero' })
+
+/**
+ * Format a percentage from 0 to 100 for the user's locale
+ *
+ * @param percentage the percentage to format
+ */
+function formatPercent(percentage: number): string {
+	return percent.format(percentage / 100)
+}
+
+/**
+ * The shares of detractors, passives and promoters as text, e.g. "25% detractors · 25% passives · 50% promoters"
+ *
+ * @param detractors the share of detractors in percent
+ * @param passives the share of passives in percent
+ * @param promoters the share of promoters in percent
+ */
+function formatPromoterShares(
+	detractors: number,
+	passives: number,
+	promoters: number,
+): string {
+	// TRANSLATORS {detractors}, {passives} and {promoters} are percentages, e.g. "25% detractors · 25% passives · 50% promoters"
+	return t(
+		'forms',
+		'{detractors} detractors · {passives} passives · {promoters} promoters',
+		{
+			detractors: formatPercent(detractors),
+			passives: formatPercent(passives),
+			promoters: formatPercent(promoters),
+		},
+	)
+}
+
+/**
+ * The promoter score with its sign, e.g. "+11", "0" or "−25"
+ *
+ * @param score the promoter score
+ */
+function formatScore(score: number): string {
+	return signedCount
+		.formatToParts(score)
+		.map((part) => (part.type === 'minusSign' ? '−' : part.value))
+		.join('')
+}
 
 export default defineComponent({
 	name: 'ResultsSummary',
@@ -194,6 +368,19 @@ export default defineComponent({
 	},
 
 	setup(props) {
+		const isRating = computed(
+			() =>
+				props.question.type === 'linearscale'
+				&& props.question.extraSettings?.questionType
+					=== LinearScaleType.Rating,
+		)
+		const isPromoter = computed(
+			() =>
+				props.question.type === 'linearscale'
+				&& props.question.extraSettings?.questionType
+					=== LinearScaleType.Promoter,
+		)
+
 		const questionTypeLabel = computed(() => {
 			const label = answerTypes[props.question.type]?.label ?? ''
 
@@ -217,13 +404,20 @@ export default defineComponent({
 				}
 			}
 
+			if (isRating.value) {
+				return `${label} (${t('forms', 'Rating')})`
+			}
+
 			if (props.question.type === 'linearscale') {
+				const defaultLabels = getLinearScaleDefaultLabels(
+					props.question.extraSettings?.questionType,
+				)
 				const labelLowest =
 					props.question.extraSettings?.optionsLabelLowest
-					?? t('forms', 'Strongly disagree')
+					?? defaultLabels.lowest
 				const labelHighest =
 					props.question.extraSettings?.optionsLabelHighest
-					?? t('forms', 'Strongly agree')
+					?? defaultLabels.highest
 				const optionsLowest =
 					props.question.extraSettings?.optionsLowest?.toString() ?? '1'
 				const optionsHighest =
@@ -237,7 +431,9 @@ export default defineComponent({
 					descriptionParts.push(`${optionsHighest}: ${labelHighest}`)
 				}
 
-				return `${label} (${descriptionParts.join(', ')})`
+				return descriptionParts.length > 0
+					? `${label} (${descriptionParts.join(', ')})`
+					: label
 			}
 
 			return label
@@ -294,9 +490,9 @@ export default defineComponent({
 
 			// Also record 'No response'
 			questionOptionsStats.unshift({
-				// TRANSLATORS Counts on Results-Summary, how many users did not respond to this question.
 				local: false,
 				id: -2,
+				// TRANSLATORS Counts on Results-Summary, how many users did not respond to this question.
 				text: t('forms', 'No response'),
 				order: 0,
 				questionId: props.question.id,
@@ -326,7 +522,7 @@ export default defineComponent({
 						} else {
 							questionOptionsStats.push({
 								local: false,
-								id: -3,
+								id: -1 - questionOptionsStats.length,
 								text: answer.text,
 								order: 0,
 								questionId: props.question.id,
@@ -405,7 +601,8 @@ export default defineComponent({
 			const result = Object.values(stats)
 				.map((s) => ({
 					...s,
-					avgRank: s.count > 0 ? (s.rankSum / s.count).toFixed(1) : '-',
+					avgRank:
+						s.count > 0 ? oneDecimal.format(s.rankSum / s.count) : '-',
 				}))
 				.sort((a, b) => b.bordaTotal - a.bordaTotal)
 
@@ -544,15 +741,85 @@ export default defineComponent({
 							=== GridCellType.Number
 						&& matrix[rowId][columnId].answersCount > 0
 					) {
-						matrix[rowId][columnId].averageValue = (
+						matrix[rowId][columnId].averageValue = oneDecimal.format(
 							matrix[rowId][columnId].totalValue
-							/ matrix[rowId][columnId].answersCount
-						).toFixed(1)
+								/ matrix[rowId][columnId].answersCount,
+						)
 					}
 				}
 			}
 
 			return matrix
+		})
+
+		const ratingSummary = computed(() => {
+			if (!isRating.value) {
+				return null
+			}
+			const highest = props.question.extraSettings?.optionsHighest ?? 5
+			const rated = questionOptions.value.filter((option) => option.id >= 0)
+			const count = rated.reduce((total, option) => total + option.count, 0)
+			const sum = rated.reduce(
+				(total, option) => total + Number(option.text) * option.count,
+				0,
+			)
+			const average = count === 0 ? 0 : sum / count
+			const outside = questionOptions.value
+				.filter((option) => option.id < -2)
+				.reduce((total, option) => total + option.count, 0)
+			const icon = getRatingIcon(props.question.extraSettings?.ratingIcon)
+			const quarters = Math.round(average * 4)
+			const rest = quarters % 4
+			const cuts = RATING_ICON_QUARTERS[icon.id]
+			const partial = rest
+				? isRTL()
+					? 1 - cuts[3 - rest]
+					: cuts[rest - 1]
+				: 0
+			return {
+				icon,
+				iconSize: RATING_ICON_SIZE,
+				highest,
+				count,
+				average,
+				fill: `${(Math.floor(quarters / 4) + partial) * RATING_ICON_SIZE}px`,
+				// TRANSLATORS The average rating out of the highest rating, e.g. "3.8 of 5"
+				score: t('forms', '{average} of {highest}', {
+					average: oneDecimal.format(average),
+					highest: formatCount(highest),
+				}),
+				countText: n('forms', '{count} rating', '{count} ratings', count, {
+					count: formatCount(count),
+				}),
+				outsideText:
+					outside === 0
+						? ''
+						: n(
+								'forms',
+								'{count} rating outside the scale is not counted',
+								'{count} ratings outside the scale are not counted',
+								outside,
+								{ count: formatCount(outside) },
+							),
+			}
+		})
+
+		const averageRating = computed<string | null>(() => {
+			const summary = ratingSummary.value
+			if (!summary || summary.count === 0) {
+				return null
+			}
+			return n(
+				'forms',
+				'Average rating {average} of {highest}, from {count} rating',
+				'Average rating {average} of {highest}, from {count} ratings',
+				summary.count,
+				{
+					average: oneDecimal.format(summary.average),
+					highest: formatCount(summary.highest),
+					count: formatCount(summary.count),
+				},
+			)
 		})
 
 		// For text answers like short answer and long text
@@ -607,16 +874,117 @@ export default defineComponent({
 			answersModels.unshift({
 				id: -1,
 				questionId: props.question.id,
-				text: `${noResponseCount} (${noResponsePercentage}%): ${t('forms', 'No response')}`,
+				text: `${formatCount(noResponseCount)} (${formatPercent(noResponsePercentage)}): ${t('forms', 'No response')}`,
 			})
 
 			return answersModels
 		})
 
+		/**
+		 * The answers to a linear scale question within its scale as each answered value with its
+		 * answer count, in ascending order of the values, taken from the bars; empty for other question types.
+		 */
+		const scaleCounts = computed<Array<{ value: number; count: number }>>(() => {
+			if (props.question.type !== 'linearscale') {
+				return []
+			}
+			return questionOptions.value
+				.filter((option) => option.id >= 0 && option.count > 0)
+				.map((option) => ({
+					value: parseFloat(option.text),
+					count: option.count,
+				}))
+				.filter(({ value }) => !isNaN(value))
+				.sort((a, b) => a.value - b.value)
+		})
+
+		/**
+		 * The number of answers within the scale whose value passes a test
+		 *
+		 * @param test the test for a value, every value without one
+		 */
+		const countAnswers = (test: (value: number) => boolean = () => true) =>
+			scaleCounts.value
+				.filter(({ value }) => test(value))
+				.reduce((total, { count }) => total + count, 0)
+
+		/**
+		 * The value at a position among all answers within the scale in ascending order
+		 *
+		 * @param position the position, from 0
+		 */
+		const valueAt = (position: number): number => {
+			let seen = 0
+			for (const { value, count } of scaleCounts.value) {
+				seen += count
+				if (position < seen) {
+					return value
+				}
+			}
+			return NaN
+		}
+
+		/**
+		 * Answer count, average and median of a linear scale question;
+		 * null without answers and for a rating.
+		 */
+		const numericStats = computed(() => {
+			if (isRating.value) {
+				return null
+			}
+			const count = countAnswers()
+			if (count === 0) {
+				return null
+			}
+			const sum = scaleCounts.value.reduce(
+				(total, { value, count }) => total + value * count,
+				0,
+			)
+
+			return {
+				count,
+				mean: sum / count,
+				median:
+					(valueAt(Math.floor((count - 1) / 2))
+						+ valueAt(Math.floor(count / 2)))
+					/ 2,
+			}
+		})
+
+		/**
+		 * Answers per group, detractor, passive and promoter shares in percent and the promoter
+		 * score, the difference of the promoter and detractor shares, using the 9-10 / 7-8 / 0-6
+		 * split. Null unless the question has the promoter sub type and answers.
+		 */
+		const promoterBreakdown = computed(() => {
+			if (!isPromoter.value) {
+				return null
+			}
+			const total = countAnswers()
+			if (total === 0) {
+				return null
+			}
+			const promoters = countAnswers((value) => value >= 9)
+			const detractors = countAnswers((value) => value <= 6)
+			const passives = total - promoters - detractors
+			const share = (count: number) => Math.round((count * 100) / total)
+			return {
+				counts: { detractors, passives, promoters },
+				promoters: share(promoters),
+				passives: share(passives),
+				detractors: share(detractors),
+				score: share(promoters) - share(detractors),
+			}
+		})
+
 		return {
 			IconFile,
 			answerTypes,
+			numericStats,
+			promoterBreakdown,
 			questionTypeLabel,
+			averageRating,
+			ratingSummary,
 			questionOptions,
 			rankingStats,
 			maxBordaScore,
@@ -624,6 +992,12 @@ export default defineComponent({
 			gridRows,
 			gridValue,
 			answers,
+			formatCount,
+			formatPercent,
+			formatPromoterShares,
+			formatScore,
+			promoterGroups: ['detractors', 'passives', 'promoters'] as const,
+			oneDecimal,
 			t,
 		}
 	},
@@ -632,6 +1006,7 @@ export default defineComponent({
 
 <style lang="scss" scoped>
 .question-summary {
+	container-type: inline-size;
 	padding-inline: var(--default-clickable-area) 16px;
 
 	h3 {
@@ -641,6 +1016,50 @@ export default defineComponent({
 	&__detail {
 		color: var(--color-text-lighter);
 		margin-block-start: -8px;
+	}
+
+	&__rating {
+		margin-block-start: calc(var(--default-grid-baseline) * 2);
+
+		&-average {
+			align-items: center;
+			display: flex;
+			flex-wrap: wrap;
+			gap: calc(var(--default-grid-baseline) * 3);
+		}
+
+		&-icons {
+			color: var(--rating-color);
+			display: inline-flex;
+			position: relative;
+		}
+
+		&-icons-row {
+			color: var(--color-border-maxcontrast);
+			display: flex;
+			flex-shrink: 0;
+
+			&--filled {
+				color: var(--rating-color);
+				inset-block-start: 0;
+				inset-inline-start: 0;
+				overflow: hidden;
+				position: absolute;
+			}
+
+			:deep(.icon-vue) {
+				flex-shrink: 0;
+			}
+		}
+
+		&-score {
+			font-size: 1.5em;
+			font-weight: bold;
+		}
+
+		&-count {
+			color: var(--color-text-maxcontrast);
+		}
 	}
 
 	&__text,
@@ -698,6 +1117,8 @@ export default defineComponent({
 
 				&::-webkit-meter-bar {
 					height: calc(var(--border-radius) * 2);
+					background: var(--color-background-dark);
+					border-radius: var(--border-radius);
 				}
 
 				// The pseudo-classes of -moz and -webkit have to stay separated even with SCSS, otherwise they don’t work
@@ -712,6 +1133,20 @@ export default defineComponent({
 					background: var(--gradient-primary-background);
 					border-radius: var(--border-radius);
 				}
+			}
+		}
+	}
+
+	@media (forced-colors: active) {
+		li meter {
+			outline: 1px solid CanvasText;
+
+			&::-webkit-meter-optimum-value {
+				background: Highlight;
+			}
+
+			&::-moz-meter-bar {
+				background: Highlight;
 			}
 		}
 	}
@@ -765,6 +1200,103 @@ export default defineComponent({
 			text-align: start;
 			position: sticky;
 			inset-inline-start: 0;
+		}
+	}
+}
+
+.question-summary__figures {
+	display: grid;
+	gap: calc(var(--default-grid-baseline) * 2);
+	grid-template-columns: repeat(3, 1fr);
+	margin-block: calc(var(--default-grid-baseline) * 3)
+		calc(var(--default-grid-baseline) * 4);
+	padding: 0;
+
+	@container (max-width: 375px) {
+		grid-template-columns: repeat(2, 1fr);
+
+		> div:nth-child(3) {
+			grid-column: span 2;
+		}
+	}
+
+	> div {
+		background-color: var(--color-background-hover);
+		border-radius: var(--border-radius-large);
+		padding: calc(var(--default-grid-baseline) * 2)
+			calc(var(--default-grid-baseline) * 3);
+	}
+
+	dt,
+	dd {
+		display: block;
+		width: auto;
+		margin: 0;
+		padding: 0;
+		white-space: normal;
+		text-align: start;
+	}
+
+	dt {
+		color: var(--color-text-maxcontrast);
+		font-size: var(--default-font-size);
+	}
+
+	dd {
+		font-size: 1.5em;
+		font-weight: bold;
+	}
+
+	> div.question-summary__figures-promoter {
+		grid-column: 1 / -1;
+	}
+
+	dd.question-summary__figures-detail {
+		color: var(--color-text-maxcontrast);
+		font-size: var(--default-font-size);
+		font-weight: normal;
+	}
+
+	dd.question-summary__figures-split {
+		border-radius: var(--border-radius-pill);
+		display: flex;
+		gap: 2px;
+		height: calc(var(--default-grid-baseline) * 2);
+		margin-block: var(--default-grid-baseline);
+		overflow: hidden;
+
+		> span {
+			flex-basis: 0;
+		}
+	}
+
+	.question-summary__figures-split--detractors {
+		background-color: var(--color-element-error);
+	}
+
+	.question-summary__figures-split--passives {
+		background-color: var(--color-element-warning);
+	}
+
+	.question-summary__figures-split--promoters {
+		background-color: var(--color-element-success);
+	}
+
+	@media (forced-colors: active) {
+		dd.question-summary__figures-split {
+			border: 1px solid CanvasText;
+		}
+
+		.question-summary__figures-split--detractors {
+			background-color: CanvasText;
+		}
+
+		.question-summary__figures-split--passives {
+			background-color: GrayText;
+		}
+
+		.question-summary__figures-split--promoters {
+			background-color: Highlight;
 		}
 	}
 }

@@ -13,10 +13,10 @@ use OCA\Forms\Constants;
 use OCA\Forms\Db\Answer;
 use OCA\Forms\Db\AnswerMapper;
 use OCA\Forms\Db\Form;
-use OCA\Forms\Db\Option;
 use OCA\Forms\Db\OptionMapper;
 use OCA\Forms\Db\Question;
 use OCA\Forms\Db\QuestionMapper;
+use OCA\Forms\Db\Submission;
 use OCA\Forms\Db\SubmissionMapper;
 use OCA\Forms\Db\UploadedFileMapper;
 use OCA\Forms\ResponseDefinitions;
@@ -36,7 +36,9 @@ use OCP\IUserSession;
 use OCP\Mail\IEmailValidator;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use PhpOffice\PhpSpreadsheet\IOFactory;
+use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 use PhpOffice\PhpSpreadsheet\Writer\Csv;
 use Psr\Log\LoggerInterface;
@@ -46,6 +48,12 @@ use Psr\Log\LoggerInterface;
  * @psalm-import-type FormsAnswer from ResponseDefinitions
  */
 class SubmissionService {
+	/**
+	 * Built-in Excel number format index for 'h:mm'.
+	 * PhpSpreadsheet only exposes constants for indexes 14 (short date) and 22 (date time).
+	 */
+	private const NUMBER_FORMAT_TIME_INDEX = 20;
+
 	private readonly ?IUser $currentUser;
 
 	public function __construct(
@@ -73,13 +81,17 @@ class SubmissionService {
 	 * Get all the answers of a given submission
 	 *
 	 * @param int $submissionId the submission id
+	 * @param array<int, true> $activeQuestionIds ids of the active questions as keys, to filter answers
 	 * @return list<FormsAnswer>
 	 */
-	private function getAnswers(int $submissionId): array {
+	private function getAnswers(int $submissionId, array $activeQuestionIds): array {
 		$answerList = [];
 		try {
 			$answerEntities = $this->answerMapper->findBySubmission($submissionId);
 			foreach ($answerEntities as $answerEntity) {
+				if (!isset($activeQuestionIds[$answerEntity->getQuestionId()])) {
+					continue;
+				}
 				$answerList[] = $answerEntity->read();
 			}
 		} catch (DoesNotExistException) {
@@ -87,6 +99,16 @@ class SubmissionService {
 		} finally {
 			return $answerList;
 		}
+	}
+
+	/**
+	 * Get the ids of the given questions as keys
+	 *
+	 * @param list<Question> $questions questions that are not deleted
+	 * @return array<int, true> the question ids as keys
+	 */
+	private function getActiveQuestionIds(array $questions): array {
+		return array_fill_keys(array_map(static fn (Question $question) => $question->getId(), $questions), true);
 	}
 
 	/**
@@ -110,9 +132,23 @@ class SubmissionService {
 		try {
 			$submissionEntities = $this->submissionMapper->findByForm($formId, $userId, $query, $limit, $offset);
 
+			$submissionIds = array_map(static fn (Submission $submission) => $submission->getId(), $submissionEntities);
+			$answersBySubmission = [];
+			foreach ($this->answerMapper->findBySubmissions($submissionIds) as $answer) {
+				$answersBySubmission[$answer->getSubmissionId()][] = $answer;
+			}
+
+			$activeQuestionIds = $this->getActiveQuestionIds($this->questionMapper->findByForm($formId));
+
 			foreach ($submissionEntities as $submissionEntity) {
 				$submission = $submissionEntity->read();
-				$submission['answers'] = $this->getAnswers($submission['id']);
+				$answers = [];
+				foreach ($answersBySubmission[$submission['id']] ?? [] as $answer) {
+					if (isset($activeQuestionIds[$answer->getQuestionId()])) {
+						$answers[] = $answer->read();
+					}
+				}
+				$submission['answers'] = $answers;
 				$submissionList[] = $submission;
 			}
 		} catch (DoesNotExistException) {
@@ -138,7 +174,8 @@ class SubmissionService {
 		try {
 			$submissionEntity = $this->submissionMapper->findById($submissionId);
 			$submission = $submissionEntity->read();
-			$submission['answers'] = $this->getAnswers($submission['id']);
+			$activeQuestionIds = $this->getActiveQuestionIds($this->questionMapper->findByForm($submission['formId']));
+			$submission['answers'] = $this->getAnswers($submission['id'], $activeQuestionIds);
 			return $submission;
 		} catch (DoesNotExistException) {
 			return null;
@@ -221,6 +258,7 @@ class SubmissionService {
 			throw new \InvalidArgumentException('Invalid file format');
 		}
 
+		$submissionEntities = [];
 		try {
 			$submissionEntities = $this->submissionMapper->findByForm($form->getId());
 		} catch (DoesNotExistException) {
@@ -231,12 +269,37 @@ class SubmissionService {
 		$submissionEntities = array_reverse($submissionEntities);
 
 		$questions = $this->questionMapper->findByForm($form->getId());
+
+		$activeQuestionIds = $this->getActiveQuestionIds($questions);
+
 		$defaultTimeZone = $this->config->getSystemValueString('default_timezone', 'UTC');
 
 		if (!$this->currentUser) {
 			$userTimezone = $this->userConfig->getValueString($form->getOwnerId(), 'core', 'timezone', $defaultTimeZone);
 		} else {
 			$userTimezone = $this->userConfig->getValueString($this->currentUser->getUID(), 'core', 'timezone', $defaultTimeZone);
+		}
+
+		// Fetch all answers of the loaded submissions at once, grouped by submission
+		$submissionIds = array_map(static fn (Submission $submission) => $submission->getId(), $submissionEntities);
+		$answersBySubmission = [];
+		foreach ($this->answerMapper->findBySubmissions($submissionIds) as $answer) {
+			if (!isset($activeQuestionIds[$answer->getQuestionId()])) {
+				continue;
+			}
+			$answersBySubmission[$answer->getSubmissionId()][] = $answer;
+		}
+
+		// Resolve each submitting user's display name only once
+		$userDisplayNames = [];
+		foreach (array_unique(array_map(static fn (Submission $submission) => $submission->getUserId(), $submissionEntities)) as $userId) {
+			$userDisplayNames[$userId] = $this->userManager->getDisplayName($userId);
+		}
+
+		// Fetch all options of the form's questions at once, grouped by question
+		$optionsByQuestion = [];
+		foreach ($this->optionMapper->findByQuestions(array_keys($activeQuestionIds)) as $option) {
+			$optionsByQuestion[$option->getQuestionId()][] = $option;
 		}
 
 		// Process initial header
@@ -253,19 +316,21 @@ class SubmissionService {
 		$gridColumnsPerQuestionId = [];
 		/** @var array<int, list<int>> $rankingOptionsPerQuestionId */
 		$rankingOptionsPerQuestionId = [];
+		/** @var array<int, int> $exportColumnCountPerQuestionId */
+		$exportColumnCountPerQuestionId = [];
 
 		$optionPerOptionId = [];
 		foreach ($questions as $question) {
 			if ($question->getType() === Constants::ANSWER_TYPE_GRID) {
 				$gridCellType = $question->getExtraSettings()['questionType'];
-				$options = $this->optionMapper->findByQuestion($question->getId());
+				$options = $optionsByQuestion[$question->getId()] ?? [];
 
 				foreach ($options as $option) {
 					$optionPerOptionId[$option->getId()] = $option;
-					if ($option->getOptionType() === Option::OPTION_TYPE_ROW) {
+					if ($option->getOptionType() === Constants::OPTION_TYPE_ROW) {
 						$gridRowsPerQuestionId[$question->getId()][] = $option->getId();
 					}
-					if ($option->getOptionType() === Option::OPTION_TYPE_COLUMN) {
+					if ($option->getOptionType() === Constants::OPTION_TYPE_COLUMN) {
 						$gridColumnsPerQuestionId[$question->getId()][] = $option->getId();
 					}
 				}
@@ -281,12 +346,16 @@ class SubmissionService {
 						}
 					}
 				}
+
+				$exportColumnCountPerQuestionId[$question->getId()] = count($gridRowsPerQuestionId[$question->getId()] ?? [])
+					* ($gridCellType === Constants::ANSWER_GRID_TYPE_NUMBER ? count($gridColumnsPerQuestionId[$question->getId()] ?? []) : 1);
 			} elseif ($question->getType() === Constants::ANSWER_TYPE_RANKING) {
-				$options = $this->optionMapper->findByQuestion($question->getId());
+				$options = $optionsByQuestion[$question->getId()] ?? [];
 				foreach ($options as $option) {
 					$optionPerOptionId[$option->getId()] = $option;
 					$rankingOptionsPerQuestionId[$question->getId()][] = $option->getId();
 				}
+				$exportColumnCountPerQuestionId[$question->getId()] = count($rankingOptionsPerQuestionId[$question->getId()] ?? []);
 				foreach ($rankingOptionsPerQuestionId[$question->getId()] as $optionId) {
 					$header[] = ['id' => 'question-id-' . $question->getId() . '-' . $optionId, 'title' => $question->getText() . ' (' . $optionPerOptionId[$optionId]->getText() . ')'];
 				}
@@ -307,22 +376,24 @@ class SubmissionService {
 			$row[] = $submission->getId();
 
 			// User
-			$user = $this->userManager->get($submission->getUserId());
-			if ($user === null) {
+			$userId = $submission->getUserId();
+			$displayName = $userDisplayNames[$userId] ?? null;
+			if ($displayName === null) {
 				// Give empty userId
 				$row[] = '';
 				// TRANSLATORS Shown on export if no Display-Name is available.
 				$row[] = $this->l10n->t('Anonymous user');
 			} else {
-				$row[] = $user->getUID();
-				$row[] = $user->getDisplayName();
+				$row[] = $userId;
+				$row[] = $displayName;
 			}
 
 			// Date
-			$row[] = date_format(date_timestamp_set(new DateTime(), $submission->getTimestamp())->setTimezone(new DateTimeZone($userTimezone)), 'c');
+			$submissionDate = date_timestamp_set(new DateTime(), $submission->getTimestamp())->setTimezone(new DateTimeZone($userTimezone));
+			$row[] = $this->typedCellValue(ExcelDate::dateTimeToExcel($submissionDate), NumberFormat::DATE_TIME_INDEX, $submissionDate->format('c'));
 
 			// Answers, make sure we keep the question order
-			$answers = array_reduce($this->answerMapper->findBySubmission($submission->getId()),
+			$answers = array_reduce($answersBySubmission[$submission->getId()] ?? [],
 				function (array $carry, Answer $answer) use ($questionPerQuestionId, $gridRowsPerQuestionId, $gridColumnsPerQuestionId, $rankingOptionsPerQuestionId, $optionPerOptionId) {
 					$questionId = $answer->getQuestionId();
 					$questionType = isset($questionPerQuestionId[$questionId]) ? $questionPerQuestionId[$questionId]->getType() : null;
@@ -342,7 +413,8 @@ class SubmissionService {
 						$columns = [];
 						foreach ($gridRowsPerQuestionId[$questionId] as $row) {
 							if (empty($answerText[$row])) {
-								$columns[] = '';
+								$emptyCells = $gridCellType === Constants::ANSWER_GRID_TYPE_NUMBER ? count($gridColumnsPerQuestionId[$questionId] ?? []) : 1;
+								array_push($columns, ...array_fill(0, $emptyCells, ''));
 								continue;
 							}
 
@@ -353,7 +425,7 @@ class SubmissionService {
 							} elseif ($gridCellType === Constants::ANSWER_GRID_TYPE_NUMBER) {
 								// For number grids, we need to create a header for each cell in the grid
 								foreach ($gridColumnsPerQuestionId[$questionId] as $column) {
-									if (empty($answerText[$row][$column])) {
+									if (!isset($answerText[$row][$column]) || $answerText[$row][$column] === '') {
 										$columns[] = '';
 										continue;
 									}
@@ -383,7 +455,11 @@ class SubmissionService {
 				}, []);
 
 			foreach ($questions as $question) {
-				$row[] = $answers[$question->getId()] ?? null;
+				$answer = $answers[$question->getId()] ?? null;
+				if ($answer === null && isset($exportColumnCountPerQuestionId[$question->getId()])) {
+					$answer = ['columns' => array_fill(0, $exportColumnCountPerQuestionId[$question->getId()], '')];
+				}
+				$row[] = $this->answerExportValue($question, $answer);
 			}
 
 			$data[] = $row;
@@ -394,7 +470,7 @@ class SubmissionService {
 
 	/**
 	 * @param array<int, array{id: string, title: string}> $header
-	 * @param list<non-empty-list<array{columns?: list<mixed|string>, label?: string, url?: string}|mixed|null|string>> $data
+	 * @param list<non-empty-list<array{columns?: list<mixed|string>, label?: string, typedValue?: float|int, numberFormat?: int|null, stringValue?: string, url?: string}|mixed|null|string>> $data
 	 */
 	private function exportData(array $header, array $data, string $fileFormat, ?File $file = null): string {
 		$content = null;
@@ -554,35 +630,72 @@ class SubmissionService {
 	}
 
 	/**
+	 * Whether the submit view shows the question to respondents: it needs a title, choice, dropdown and ranking questions need options, and grid questions need rows and columns
+	 *
+	 * @param array $question the question with its options
+	 */
+	private static function isShownToRespondents(array $question): bool {
+		if (preg_match('/^[\t\n\x0B\f\r\p{Z}\x{FEFF}]*$/u', (string)($question['text'] ?? '')) === 1) {
+			return false;
+		}
+
+		$optionTypes = array_map(static fn (mixed $option): mixed => is_array($option) ? ($option['optionType'] ?? null) : null, $question['options'] ?? []);
+		return match ($question['type'] ?? null) {
+			Constants::ANSWER_TYPE_MULTIPLE, Constants::ANSWER_TYPE_MULTIPLEUNIQUE, Constants::ANSWER_TYPE_DROPDOWN, Constants::ANSWER_TYPE_RANKING => $optionTypes !== [],
+			Constants::ANSWER_TYPE_GRID => in_array(Constants::OPTION_TYPE_ROW, $optionTypes, true) && in_array(Constants::OPTION_TYPE_COLUMN, $optionTypes, true),
+			default => true,
+		};
+	}
+
+	/**
+	 * Whether the values of an answer hold anything: a non-empty text, an uploaded file with its token, or a grid row with a value
+	 *
+	 * @param array $values the values of the answer
+	 */
+	private static function hasValues(array $values): bool {
+		return array_filter($values, static function (mixed $value): bool {
+			if (is_array($value)) {
+				if (isset($value['uploadedFileId'])) {
+					return !empty($value['uploadedFileId']) && !empty($value['uploadToken']);
+				}
+
+				return !empty(array_filter($value, static fn ($subValue): bool => is_array($subValue) ? !empty(array_filter($subValue)) : $subValue !== ''));
+			}
+
+			return is_scalar($value) && (string)$value !== '';
+		}) !== [];
+	}
+
+	/**
 	 * Validate all answers against the questions
+	 * Required questions the submit view does not show to respondents need no answer
+	 * Only the questions on the path of the respondent are checked, answers to skipped questions are ignored
+	 * An answer "Other" needs a text where the question has a jump for the answer "Other"
+	 *
 	 * @param array $questions Array of the questions of the form
 	 * @param array $answers Array of the submitted answers
 	 * @param string $formOwnerId Owner of the form
 	 * @param int $formId Id of the form being submitted
+	 * @return array the answers by question id, without the answers to skipped questions
 	 * @throw \InvalidArgumentException if validation failed
 	 */
-	public function validateSubmission(array $questions, array $answers, string $formOwnerId, int $formId): void {
+	public function validateSubmission(array $questions, array $answers, string $formOwnerId, int $formId): array {
+		$visibleQuestions = self::getQuestionsOnPath($questions, $answers);
+
 		// Check by questions
-		foreach ($questions as $question) {
+		foreach ($visibleQuestions as $question) {
 			$questionId = $question['id'];
-			$questionAnswered = array_key_exists($questionId, $answers);
+			$questionAnswered = array_key_exists($questionId, $answers) && $answers[$questionId] !== [];
+
+			if ($questionAnswered && !self::isListOfValues($question['type'], $answers[$questionId])) {
+				throw new \InvalidArgumentException(sprintf('Invalid answer for question "%s".', $question['text']));
+			}
 
 			// Check if all required questions have an answer
-			if ($question['isRequired']
+			if (!empty($question['isRequired'])
+				&& self::isShownToRespondents($question)
 				&& (!$questionAnswered
-				|| !array_filter($answers[$questionId], static function (string|array $value): bool {
-					if (is_array($value)) {
-						// file type
-						if (isset($value['uploadedFileId'])) {
-							return !empty($value['uploadedFileId']) && !empty($value['uploadToken']);
-						}
-
-						// Grid questions
-						return !empty(array_filter($value, static fn ($subValue): bool => is_array($subValue) ? !empty(array_filter($subValue)) : $subValue !== ''));
-					}
-
-					return $value !== '';
-				})
+				|| !self::hasValues($answers[$questionId])
 				|| (!empty($question['extraSettings']['allowOtherAnswer']) && !array_filter($answers[$questionId], fn ($value) => $value !== Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX)))
 			) {
 				throw new \InvalidArgumentException(sprintf('Question "%s" is required.', $question['text']));
@@ -633,7 +746,7 @@ class SubmissionService {
 			}
 
 			// Check if all answers are within the possible options
-			if (in_array($question['type'], Constants::ANSWER_TYPES_PREDEFINED) && empty($question['extraSettings']['allowOtherAnswer'])) {
+			if (in_array($question['type'], Constants::ANSWER_TYPES_PREDEFINED)) {
 				// Normalize option IDs once for consistent comparison (DB may return ints, request may send strings)
 				$optionIds = $this->normalizeOptionIds($question['options'] ?? []);
 
@@ -642,33 +755,32 @@ class SubmissionService {
 					if ($question['type'] === Constants::ANSWER_TYPE_LINEARSCALE) {
 						$optionsLowest = $question['extraSettings']['optionsLowest'] ?? 1;
 						$optionsHighest = $question['extraSettings']['optionsHighest'] ?? 5;
-						if (!ctype_digit((string)$answer) || intval($answer) < $optionsLowest || intval($answer) > $optionsHighest) {
-							throw new \InvalidArgumentException(sprintf('The answer for question "%s" must be an integer between %d and %d.', $question['text'], $optionsLowest, $optionsHighest));
+						$value = $this->normalizeNumericOptionId($answer);
+						if ($value === null || $value < $optionsLowest || $value > $optionsHighest) {
+							throw new \InvalidArgumentException(sprintf('The answer for question "%s" must be a whole number from %d to %d, written without leading zeros or a decimal point.', $question['text'], $optionsLowest, $optionsHighest));
 						}
 					}
 					// Check if all grid rows, columns and values match the configured grid subtype
 					elseif ($question['type'] === Constants::ANSWER_TYPE_GRID) {
 						$this->validateGridQuestion($question, $answers[$questionId]);
+					} elseif ($answer === Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX && self::isOtherAnswer($question, $answer)
+						&& in_array(true, array_column(is_array($question['extraSettings']['goTo'] ?? null) ? $question['extraSettings']['goTo'] : [], 'other'), true)) {
+						throw new \InvalidArgumentException(sprintf('The answer "Other" for question "%s" needs a text.', $question['text']));
 					}
 					// Search corresponding option, return false if non-existent
-					else {
-						// Accept numeric strings like "46" from JSON payloads reliably (e.g. with hardening extensions enabled)
-						$answerId = is_int($answer) ? $answer : (is_string($answer) ? intval(trim($answer)) : null);
-
-						// Reject non-numeric / malformed values early
-						if ($answerId === null || (string)$answerId !== (string)intval($answerId)) {
+					elseif (!self::isOtherAnswer($question, $answer)) {
+						$answerId = $this->normalizeNumericOptionId($answer);
+						if ($answerId === null || !in_array($answerId, $optionIds, true)) {
 							throw new \InvalidArgumentException(sprintf('Answer "%s" for question "%s" is not a valid option.', is_scalar($answer) ? (string)$answer : gettype($answer), $question['text']));
-						}
-
-						if (!in_array($answerId, $optionIds, true)) {
-							throw new \InvalidArgumentException(sprintf('Answer "%s" for question "%s" is not a valid option.', $answer, $question['text']));
 						}
 					}
 				}
 			}
 
-			// Handle custom validation of short answers
-			if ($question['type'] === Constants::ANSWER_TYPE_SHORT && !$this->validateShortQuestion($question, $answers[$questionId][0])) {
+			// Handle custom validation of short answers, empty answers are not stored so skip validation for them
+			if ($question['type'] === Constants::ANSWER_TYPE_SHORT
+				&& $answers[$questionId][0] !== ''
+				&& !$this->validateShortQuestion($question, $answers[$questionId][0])) {
 				throw new \InvalidArgumentException(sprintf('Invalid input for question "%s".', $question['text']));
 			}
 
@@ -724,10 +836,128 @@ class SubmissionService {
 		// Check for excess answers
 		foreach ($answers as $id => $answerArray) {
 			// Search corresponding question, return false if not found
-			if (!in_array($id, array_column($questions, 'id'))) {
-				throw new \InvalidArgumentException(sprintf('Answer for non-existent question with ID %d.', $id));
+			if (!in_array($id, array_column($questions, 'id'), true)) {
+				throw new \InvalidArgumentException(sprintf('Answer for non-existent question with ID %s.', $id));
 			}
 		}
+
+		return array_intersect_key($answers, array_flip(array_column($visibleQuestions, 'id')));
+	}
+
+	/**
+	 * The questions on the path of the respondent: from the first question, each question leads to the target of its
+	 * answer in `goTo`, else to its `next` target, else to the following question, until the end of the form.
+	 * A target that is not a later question of the form counts as the following question.
+	 * The path ends at a question that has no answer yet and a jump per answer past the following question.
+	 *
+	 * @param array $questions the questions of the form in their order
+	 * @param array $answers the answers by question id
+	 * @return list<array> the questions on the path, in their order
+	 */
+	public static function getVisibleQuestions(array $questions, array $answers): array {
+		$questions = array_values($questions);
+		$positions = array_flip(array_column($questions, 'id'));
+		$visibleQuestions = [];
+
+		$position = 0;
+		while ($position < count($questions)) {
+			$question = $questions[$position];
+			$visibleQuestions[] = $question;
+
+			$answer = $answers[$question['id']] ?? [];
+			if (self::awaitsAnswer($question, $answer, $position, $positions, count($questions))) {
+				break;
+			}
+			$target = self::getJumpTarget($question, $answer);
+			if ($target === Constants::JUMP_TARGET_SUBMIT) {
+				break;
+			}
+			$targetPosition = is_int($target) && isset($positions[$target]) ? $positions[$target] : null;
+			$position = $targetPosition !== null && $targetPosition > $position ? $targetPosition : $position + 1;
+		}
+
+		return $visibleQuestions;
+	}
+
+	/**
+	 * The questions on the path of the respondent, see getVisibleQuestions(), where questions the submit view does not show neither decide nor end the path with their jumps per answer
+	 *
+	 * @param array $questions the questions of the form in their order
+	 * @param array $answers the answers by question id
+	 * @return list<array> the questions on the path, in their order
+	 */
+	private static function getQuestionsOnPath(array $questions, array $answers): array {
+		foreach ($questions as $key => $question) {
+			if (!self::isShownToRespondents($question)) {
+				unset($questions[$key]['extraSettings']['goTo']);
+			}
+		}
+		return self::getVisibleQuestions($questions, $answers);
+	}
+
+	/**
+	 * Whether the path waits for the answer to a question: the question has a jump per answer past the following question and no answer yet.
+	 * A jump of the answer "Other" only counts while the question allows the answer "Other".
+	 *
+	 * @param array $question the question
+	 * @param mixed $answer the values of the answer to the question
+	 * @param int $position the position of the question
+	 * @param array<int, int> $positions the positions by question id
+	 * @param int $count the number of questions
+	 */
+	private static function awaitsAnswer(array $question, mixed $answer, int $position, array $positions, int $count): bool {
+		$goTo = $question['extraSettings']['goTo'] ?? null;
+		if (!is_array($goTo) || !isset(FormsService::getAllowedExtraSettings((string)($question['type'] ?? ''))['goTo'])) {
+			return false;
+		}
+		$jumpsPastFollowingQuestion = false;
+		foreach ($goTo as $jump) {
+			if (is_array($jump) && ($jump['other'] ?? false) === true && empty($question['extraSettings']['allowOtherAnswer'])) {
+				continue;
+			}
+			$target = is_array($jump) ? ($jump['target'] ?? null) : null;
+			if ($target === Constants::JUMP_TARGET_SUBMIT) {
+				$targetPosition = $count;
+			} elseif (is_int($target) && isset($positions[$target])) {
+				$targetPosition = $positions[$target];
+			} else {
+				continue;
+			}
+			if ($targetPosition > $position + 1) {
+				$jumpsPastFollowingQuestion = true;
+				break;
+			}
+		}
+		if (!$jumpsPastFollowingQuestion) {
+			return false;
+		}
+		$value = is_array($answer) && array_is_list($answer) ? ($answer[0] ?? null) : null;
+		return !(is_int($value) || is_float($value) || is_string($value)) || (string)$value === '';
+	}
+
+	/**
+	 * The jump target of a question for its answer: the target of the `goTo` entry matching the first value of the answer, else `next` on question types with `next`
+	 *
+	 * @param array $question the question
+	 * @param mixed $answer the values of the answer to the question
+	 * @return string|int|null the target, `null` for the following question
+	 */
+	private static function getJumpTarget(array $question, mixed $answer): string|int|null {
+		$extraSettings = $question['extraSettings'] ?? [];
+		$value = is_array($answer) && array_is_list($answer) ? ($answer[0] ?? null) : null;
+
+		if (is_int($value) || is_float($value) || is_string($value)) {
+			foreach (is_array($extraSettings['goTo'] ?? null) ? $extraSettings['goTo'] : [] as $jump) {
+				if ((isset($jump['optionId']) && (string)$jump['optionId'] === (string)$value)
+					|| (($jump['other'] ?? false) === true && self::isOtherAnswer($question, $value))) {
+					$target = $jump['target'] ?? null;
+					return is_int($target) || is_string($target) ? $target : null;
+				}
+			}
+		}
+
+		$next = isset(FormsService::getAllowedExtraSettings((string)($question['type'] ?? ''))['next']) ? ($extraSettings['next'] ?? null) : null;
+		return is_int($next) || is_string($next) ? $next : null;
 	}
 
 	/**
@@ -822,8 +1052,8 @@ class SubmissionService {
 	}
 
 	private function validateGridQuestion(array $question, array $answers): void {
-		$rowIds = $this->normalizeOptionIds($question['options'] ?? [], Option::OPTION_TYPE_ROW);
-		$columnIds = $this->normalizeOptionIds($question['options'] ?? [], Option::OPTION_TYPE_COLUMN);
+		$rowIds = $this->normalizeOptionIds($question['options'] ?? [], Constants::OPTION_TYPE_ROW);
+		$columnIds = $this->normalizeOptionIds($question['options'] ?? [], Constants::OPTION_TYPE_COLUMN);
 		$gridType = $question['extraSettings']['questionType'] ?? null;
 
 		foreach ($answers as $rowId => $rowAnswer) {
@@ -859,11 +1089,44 @@ class SubmissionService {
 			}
 
 			foreach ($selectedColumnIds as $columnId) {
-				if ((!is_int($columnId) && (!is_string($columnId) || !ctype_digit($columnId))) || !in_array((int)$columnId, $columnIds, true)) {
+				if (!in_array($this->normalizeNumericOptionId($columnId), $columnIds, true)) {
 					throw new \InvalidArgumentException(sprintf('Column "%s" for question "%s" is not a valid option.', is_scalar($columnId) ? (string)$columnId : gettype($columnId), $question['text']));
 				}
 			}
 		}
+	}
+
+	/**
+	 * Whether the value is the answer "Other" of a question that allows it
+	 *
+	 * @param array $question the question
+	 * @param mixed $answer a value of the answer
+	 */
+	public static function isOtherAnswer(array $question, mixed $answer): bool {
+		return !empty($question['extraSettings']['allowOtherAnswer'])
+			&& is_string($answer)
+			&& str_starts_with($answer, Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX);
+	}
+
+	/**
+	 * Whether the answer is a list of values: texts or numbers, uploaded files for file questions, or an object with the values by row for grid questions
+	 *
+	 * @param string $questionType the question type
+	 * @param mixed $answer the answer
+	 */
+	private static function isListOfValues(string $questionType, mixed $answer): bool {
+		if ($questionType === Constants::ANSWER_TYPE_GRID) {
+			return is_array($answer);
+		}
+		if (!is_array($answer) || !array_is_list($answer)) {
+			return false;
+		}
+		foreach ($answer as $value) {
+			if ($questionType === Constants::ANSWER_TYPE_FILE ? !is_array($value) : !is_scalar($value)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private function normalizeNumericOptionId(mixed $value): ?int {
@@ -871,7 +1134,7 @@ class SubmissionService {
 			return $value;
 		}
 
-		if (is_string($value) && ctype_digit($value)) {
+		if (is_string($value) && ctype_digit($value) && (string)(int)$value === $value) {
 			return (int)$value;
 		}
 
@@ -899,7 +1162,71 @@ class SubmissionService {
 		return $normalizedIds;
 	}
 
+	/**
+	 * Wrap a value so spreadsheet exports store it with a real cell type instead
+	 * of text. $numberFormat is a built-in Excel format index applied to the cell,
+	 * $stringValue is the plain-text representation used for CSV.
+	 *
+	 * @return array{typedValue: float|int, numberFormat: int|null, stringValue: string}
+	 */
+	private function typedCellValue(float|int $typedValue, ?int $numberFormat, string $stringValue): array {
+		return ['typedValue' => $typedValue, 'numberFormat' => $numberFormat, 'stringValue' => $stringValue];
+	}
+
+	/**
+	 * Convert an answer to a typed cell value where the question type maps to a
+	 * spreadsheet type (number, date, time). Answers that cannot be converted -
+	 * e.g. date ranges joined into a single string - keep their text form.
+	 */
+	private function answerExportValue(Question $question, mixed $answer): mixed {
+		if (!is_string($answer) || $answer === '') {
+			return $answer;
+		}
+
+		$questionType = $question->getType();
+		if ($questionType === Constants::ANSWER_TYPE_SHORT) {
+			return ($question->getExtraSettings()['validationType'] ?? null) === 'number' && is_numeric($answer)
+				? $this->typedCellValue(+$answer, null, $answer)
+				: $answer;
+		}
+
+		if ($questionType !== Constants::ANSWER_TYPE_DATE && $questionType !== Constants::ANSWER_TYPE_TIME) {
+			return $answer;
+		}
+
+		$answerFormat = Constants::ANSWER_PHPDATETIME_FORMAT[$questionType];
+		$dateTime = DateTime::createFromFormat('!' . $answerFormat, $answer, new DateTimeZone('UTC'));
+		if ($dateTime === false || $dateTime->format($answerFormat) !== $answer) {
+			return $answer;
+		}
+
+		if ($questionType === Constants::ANSWER_TYPE_DATE) {
+			return $this->typedCellValue(ExcelDate::dateTimeToExcel($dateTime), NumberFormat::SHORT_DATE_INDEX, $answer);
+		}
+
+		// A time of day is stored as the fraction of a day
+		$secondsOfDay = (int)$dateTime->format('H') * 3600 + (int)$dateTime->format('i') * 60 + (int)$dateTime->format('s');
+		return $this->typedCellValue($secondsOfDay / 86400, self::NUMBER_FORMAT_TIME_INDEX, $answer);
+	}
+
 	private function setCellValue(Worksheet $activeWorksheet, int $column, int $row, mixed $value, string $fileFormat): void {
+		// Typed values get a matching cell type/format for spreadsheet formats,
+		// while CSV keeps their plain-text representation.
+		if (is_array($value) && isset($value['typedValue'])) {
+			if ($fileFormat === 'csv') {
+				$activeWorksheet->getCell([$column, $row])
+					->setValueExplicit($this->escapeCSV($value['stringValue']), DataType::TYPE_STRING);
+			} else {
+				$activeWorksheet->setCellValue([$column, $row], $value['typedValue']);
+				if ($value['numberFormat'] !== null) {
+					$activeWorksheet->getStyle([$column, $row])
+						->getNumberFormat()
+						->setBuiltInFormatCode($value['numberFormat']);
+				}
+			}
+			return;
+		}
+
 		if (!is_string($value)) {
 			$activeWorksheet->setCellValue([$column, $row], $value);
 			return;

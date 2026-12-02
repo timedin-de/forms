@@ -8,13 +8,15 @@ declare(strict_types=1);
 
 namespace OCA\Forms\Tests\Unit\Controller;
 
+use OCA\Forms\Constants;
 use OCA\Forms\Controller\PageController;
+use OCA\Forms\Db\Form;
 use OCA\Forms\Db\FormMapper;
 use OCA\Forms\Db\ShareMapper;
-use OCA\Forms\Db\SubmissionMapper;
 use OCA\Forms\Service\ConfigService;
 use OCA\Forms\Service\FormsService;
 use OCP\Accounts\IAccountManager;
+use OCP\App\IAppManager;
 use OCP\AppFramework\Http\ContentSecurityPolicy;
 use OCP\AppFramework\Http\TemplateResponse;
 use OCP\AppFramework\Services\IInitialState;
@@ -33,7 +35,6 @@ class PageControllerTest extends TestCase {
 	private IRequest|MockObject $request;
 	private FormMapper|MockObject $formMapper;
 	private ShareMapper|MockObject $shareMapper;
-	private SubmissionMapper|MockObject $submissionMapper;
 	private ConfigService|MockObject $configService;
 	private FormsService|MockObject $formsService;
 	private IAccountManager|MockObject $accountManager;
@@ -43,6 +44,7 @@ class PageControllerTest extends TestCase {
 	private IURLGenerator|MockObject $urlGenerator;
 	private IUserManager|MockObject $userManager;
 	private IUserSession|MockObject $userSession;
+	private IAppManager|MockObject $appManager;
 
 	public function setUp(): void {
 		parent::setUp();
@@ -50,7 +52,6 @@ class PageControllerTest extends TestCase {
 		$this->request = $this->createMock(IRequest::class);
 		$this->formMapper = $this->createMock(FormMapper::class);
 		$this->shareMapper = $this->createMock(ShareMapper::class);
-		$this->submissionMapper = $this->createMock(SubmissionMapper::class);
 		$this->configService = $this->createMock(ConfigService::class);
 		$this->formsService = $this->createMock(FormsService::class);
 		$this->accountManager = $this->createMock(IAccountManager::class);
@@ -60,13 +61,13 @@ class PageControllerTest extends TestCase {
 		$this->urlGenerator = $this->createMock(IURLGenerator::class);
 		$this->userManager = $this->createMock(IUserManager::class);
 		$this->userSession = $this->createMock(IUserSession::class);
+		$this->appManager = $this->createMock(IAppManager::class);
 
 		$this->pageController = new PageController(
 			'forms',
 			$this->request,
 			$this->formMapper,
 			$this->shareMapper,
-			$this->submissionMapper,
 			$this->configService,
 			$this->formsService,
 			$this->accountManager,
@@ -75,7 +76,8 @@ class PageControllerTest extends TestCase {
 			$this->l10n,
 			$this->urlGenerator,
 			$this->userManager,
-			$this->userSession
+			$this->userSession,
+			$this->appManager,
 		);
 	}
 
@@ -87,5 +89,53 @@ class PageControllerTest extends TestCase {
 			->method('setContentSecurityPolicy')
 			->with(self::callback(fn (ContentSecurityPolicy $csp): bool => preg_match('/frame-ancestors[^;]* \*[ ;]/', $csp->buildPolicy()) !== false));
 		TestCase::invokePrivate($this->pageController, 'setEmbeddedCSP', [$response]);
+	}
+
+	/**
+	 * Render the public submit view of the form
+	 *
+	 * @return array<string, mixed> the provided initial states
+	 */
+	private function createPublicSubmitView(Form $form): array {
+		$initialStates = [];
+		$this->initialState->method('provideInitialState')
+			->willReturnCallback(function (string $key, $value) use (&$initialStates) {
+				$initialStates[$key] = $value;
+			});
+
+		TestCase::invokePrivate($this->pageController, 'createPublicSubmitView', [$form, 'hash']);
+		return $initialStates;
+	}
+
+	public function testPublicSubmitViewOfNotYetOpenedForm() {
+		$form = new Form();
+		$form->setOpens(1700000000);
+		$this->formsService->method('hasFormExpired')->willReturn(false);
+		$this->formsService->method('hasFormOpened')->with($form)->willReturn(false);
+		$this->formsService->expects($this->never())->method('getPublicForm');
+		$this->userSession->method('isLoggedIn')->willReturn(true);
+
+		$initialStates = $this->createPublicSubmitView($form);
+
+		$this->assertSame([
+			'opens' => 1700000000,
+			'renderAs' => Constants::EMPTY_NOTYETOPEN,
+		], $initialStates);
+	}
+
+	public function testPublicSubmitViewOfOpenedForm() {
+		$form = new Form();
+		$this->formsService->method('hasFormExpired')->willReturn(false);
+		$this->formsService->method('hasFormOpened')->with($form)->willReturn(true);
+		$this->formsService->expects($this->once())
+			->method('getPublicForm')
+			->with($form)
+			->willReturn([]);
+		$this->userSession->method('isLoggedIn')->willReturn(true);
+
+		$initialStates = $this->createPublicSubmitView($form);
+
+		$this->assertArrayHasKey('form', $initialStates);
+		$this->assertArrayNotHasKey('renderAs', $initialStates);
 	}
 }

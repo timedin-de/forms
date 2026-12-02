@@ -5,6 +5,109 @@
 
 # Changelog
 
+## v5.4.5 - 2026-11-27
+
+[Full Changelog](https://github.com/nextcloud/forms/compare/v5.4.4...v5.4.5)
+
+### Fixed
+
+- fix(editor): keep the form header inside narrow screens by @AndyScherzinger in [\#4038](https://github.com/nextcloud/forms/pull/4038)
+- fix(submit): keep the form header inside narrow screens by @AndyScherzinger in [\#4043](https://github.com/nextcloud/forms/pull/4043)
+- fix(questions): let a corrected short answer submit right away by @AndyScherzinger in [\#4033](https://github.com/nextcloud/forms/pull/4033)
+- fix(date): align the answer preview with the other answer inputs by @AndyScherzinger in [\#4037](https://github.com/nextcloud/forms/pull/4037)
+- fix(API): update form lastUpdated on updateSubmission by @Chartman123 in [\#4031](https://github.com/nextcloud/forms/pull/4031)
+- fix(forms): make the full file upload field clickable by @s24407-pj in [\#4045](https://github.com/nextcloud/forms/pull/4045)
+
+## v5.4.4 - 2026-11-24
+
+[Full Changelog](https://github.com/nextcloud/forms/compare/v5.4.3...v5.4.4)
+
+### Fixed
+
+- fix: unify checks for deleted questions and don't load submissions to deleted questions by @Chartman123 in [\#4017](https://github.com/nextcloud/forms/pull/4017)
+- fix(a11y): use correct color for invalid question indicator by @Chartman123 in [\#4014](https://github.com/nextcloud/forms/pull/4014)
+- fix(a11y): keep a single main landmark in embedded forms by @AndyScherzinger in [\#4013](https://github.com/nextcloud/forms/pull/4013)
+- fix(export): keep cells under their headers for empty grid and ranking answers by @AndyScherzinger in [\#4001](https://github.com/nextcloud/forms/pull/4001)
+- fix(api): add options only to questions that take them by @AndyScherzinger in [\#4000](https://github.com/nextcloud/forms/pull/4000)
+- docs(api): say that a question type without sub types rejects one by @AndyScherzinger in [\#3998](https://github.com/nextcloud/forms/pull/3998)
+- fix(results): show no empty parentheses for a scale without labels by @AndyScherzinger in [\#3997](https://github.com/nextcloud/forms/pull/3997)
+- fix(a11y): keep result bars visible in forced colors and name ranking bars by @AndyScherzinger in [\#3991](https://github.com/nextcloud/forms/pull/3991)
+- fix(a11y): editor references and the sub menu back entry by @AndyScherzinger in [\#3990](https://github.com/nextcloud/forms/pull/3990)
+- fix(a11y): screen reader fixes for the linear scale question by @AndyScherzinger in [\#3989](https://github.com/nextcloud/forms/pull/3989)
+- fix(submit): move on past a radio group on Enter by @AndyScherzinger in [\#3988](https://github.com/nextcloud/forms/pull/3988)
+- fix(api): reject a missing or unknown grid cell type and check the sub type lock first by @AndyScherzinger in [\#3987](https://github.com/nextcloud/forms/pull/3987)
+- fix(results): draw the bar track dark in Chromium dark mode by @AndyScherzinger in [\#3985](https://github.com/nextcloud/forms/pull/3985)
+- fix(editor): show a changed extra setting immediately by @AndyScherzinger in [\#3982](https://github.com/nextcloud/forms/pull/3982)
+- fix(api): keep the sub type of a question fixed after creation by @AndyScherzinger in [\#3975](https://github.com/nextcloud/forms/pull/3975)
+- fix(results): format the summary numbers for the user's locale by @AndyScherzinger in [\#3972](https://github.com/nextcloud/forms/pull/3972)
+- fix(submit): move on to the submit button after the last answer by @AndyScherzinger in [\#3952](https://github.com/nextcloud/forms/pull/3952)
+- fix(submit): only submit the form by button or Ctrl/Cmd+Enter by @AndyScherzinger in [\#3951](https://github.com/nextcloud/forms/pull/3951)
+- fix(api): list every question type in the API description by @AndyScherzinger in [\#3950](https://github.com/nextcloud/forms/pull/3950)
+- fix(api): leave out unset extra settings when reading them by @AndyScherzinger in [\#3949](https://github.com/nextcloud/forms/pull/3949)
+- fix(edit): align the linear scale labels with the other inputs by @AndyScherzinger in [\#3947](https://github.com/nextcloud/forms/pull/3947)
+- fix(submit): tell respondents when they submit too often by @AndyScherzinger in [\#3944](https://github.com/nextcloud/forms/pull/3944)
+- fix(edit): keep focus on the used move button when reordering options by @bhardwajhimanshu2515 in [\#3937](https://github.com/nextcloud/forms/pull/3937)
+
+## v5.4.3 - 2026-11-20
+
+[Full Changelog](https://github.com/nextcloud/forms/compare/v5.4.2...v5.4.3)
+
+### Fixed
+
+- fix(grid): keep the radios of a grid apart from other questions by @AndyScherzinger in [\#3935](https://github.com/nextcloud/forms/pull/3935)
+- fix(api): rate-limit the public submission endpoints by @AndyScherzinger in [\#3931](https://github.com/nextcloud/forms/pull/3931)
+- fix(file): keep the file question in view when its input gets focus by @AndyScherzinger in [\#3929](https://github.com/nextcloud/forms/pull/3929)
+- fix(results): give every answer outside the options its own id by @AndyScherzinger in [\#3928](https://github.com/nextcloud/forms/pull/3928)
+- fix(submit): show the first unanswered required question on submit by @AndyScherzinger in [\#3927](https://github.com/nextcloud/forms/pull/3927)
+- fix(sharing): keep the search field label visible when it floats by @bhardwajhimanshu2515 in [\#3926](https://github.com/nextcloud/forms/pull/3926)
+- fix(submission): use the same answer checks for validating and storing by @AndyScherzinger in [\#3916](https://github.com/nextcloud/forms/pull/3916)
+- fix(editor): save the changes of a question one after another by @AndyScherzinger in [\#3915](https://github.com/nextcloud/forms/pull/3915)
+- fix(submit): leave removed values out of restored answers by @AndyScherzinger in [\#3914](https://github.com/nextcloud/forms/pull/3914)
+- fix(submission): count the same titles as blank as the submit view by @AndyScherzinger in [\#3913](https://github.com/nextcloud/forms/pull/3913)
+- fix(submit): restore the draft of a form opened from the navigation by @AndyScherzinger in [\#3912](https://github.com/nextcloud/forms/pull/3912)
+- fix(api): do not change deleted questions by @AndyScherzinger in [\#3910](https://github.com/nextcloud/forms/pull/3910)
+- fix(api): do not return deleted questions by @AndyScherzinger in [\#3908](https://github.com/nextcloud/forms/pull/3908)
+- fix(submission): only accept a list of values as an answer by @AndyScherzinger in [\#3904](https://github.com/nextcloud/forms/pull/3904)
+- fix(submission): only accept grid row and column ids as they are by @AndyScherzinger in [\#3903](https://github.com/nextcloud/forms/pull/3903)
+- fix(a11y): give the file upload button an accessible name by @v01dst in [\#3902](https://github.com/nextcloud/forms/pull/3902)
+- fix(migration): keep the option types and order of grid questions on import by @AndyScherzinger in [\#3884](https://github.com/nextcloud/forms/pull/3884)
+- fix(submission): keep the text of an answer "Other" as typed by @AndyScherzinger in [\#3882](https://github.com/nextcloud/forms/pull/3882)
+- fix: show form titles in the loading and lock messages as typed by @AndyScherzinger in [\#3874](https://github.com/nextcloud/forms/pull/3874)
+- fix(editor): save all extra settings changed in quick succession by @AndyScherzinger in [\#3873](https://github.com/nextcloud/forms/pull/3873)
+- fix(migration): skip answers of deleted questions on import by @AndyScherzinger in [\#3872](https://github.com/nextcloud/forms/pull/3872)
+- fix(api): treat deleted questions as not found when deleting or copying them by @AndyScherzinger in [\#3871](https://github.com/nextcloud/forms/pull/3871)
+- fix(submission): do not require hidden questions, reject booleans on linear scales by @AndyScherzinger in [\#3870](https://github.com/nextcloud/forms/pull/3870)
+- fix(analytics): count answers per question and handle forms without answers by @AndyScherzinger in [\#3869](https://github.com/nextcloud/forms/pull/3869)
+- fix(a11y): keep the focus and list structure in the editor by @AndyScherzinger in [\#3868](https://github.com/nextcloud/forms/pull/3868)
+- fix: skip short answer validation for empty optional answers by @orshih6 in [\#3803](https://github.com/nextcloud/forms/pull/3803)
+
+## v5.4.2 - 2026-11-10
+
+[Full Changelog](https://github.com/nextcloud/forms/compare/v5.4.1...v5.4.2)
+
+### Fixed
+
+- fix: prevent updating the question type via API by @Chartman123 in [\#3865](https://github.com/nextcloud/forms/pull/3865)
+- fix(a11y): use role group for ranking lists container by @yashgill-10 in [\#3842](https://github.com/nextcloud/forms/pull/3842)
+- fix(a11y): give all form fields a proper accessible name by @blizzz in [\#3811](https://github.com/nextcloud/forms/pull/3811)
+
+## v5.4.1 - 2026-10-23
+
+[Full Changelog](https://github.com/nextcloud/forms/compare/v5.4.0...v5.4.1)
+
+### Fixed
+
+- fix: shared file access by @samin-z in [\#3789](https://github.com/nextcloud/forms/pull/3789)
+- fix: respondent check by @samin-z in [\#3785](https://github.com/nextcloud/forms/pull/3785)
+- fix: remove submissionId from initial state by @Chartman123 in [\#3751](https://github.com/nextcloud/forms/pull/3751)
+- fix(grid): Fix edit of grid answers by @Koc in [\#3730](https://github.com/nextcloud/forms/pull/3730)
+- fix: silence warning for answers to deleted questions by @Chartman123 in [\#3727](https://github.com/nextcloud/forms/pull/3727)
+- fix(export): sync linked file on submission update and delete by @Koc in [\#3708](https://github.com/nextcloud/forms/pull/3708)
+
+### Merged
+
+- Perf: Replace N+1 queries with optimized `WHERE IN` by @Koc in [\#3712](https://github.com/nextcloud/forms/pull/3712)
+
 ## v5.4.0 - 2026-09-15
 
 [Full Changelog](https://github.com/nextcloud/forms/compare/v5.3.6...v5.4.0)

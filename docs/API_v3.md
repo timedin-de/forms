@@ -18,6 +18,7 @@ This file contains the API-Documentation. For more information on the returned D
 - The OCS-Endpoint _always returns_ an object called `ocs`. This contains an object `meta` holding some meta-data, as well as an object `data` holding the actual data. In this document, the response-blocks only show the `data`, if not explicitely stated different.
 
 - OpenAPI spec: a machine-readable OpenAPI description is available at `/openapi.json` in the repository root. Prefer it as source-of-truth for exact request/response shapes.
+- When the server changes data beyond what a request asked for, it reports this in the response header `X-Forms-Adjusted`, see [Adjustments by the server](#adjustments-by-the-server).
 
 ```
 "ocs": {
@@ -29,6 +30,20 @@ This file contains the API-Documentation. For more information on the returned D
   "data": <Actual data>
 }
 ```
+
+### Adjustments by the server
+
+Some requests succeed with their usual status, and their payload keeps its shape, but the server changes data beyond what the request asked for. The response header `X-Forms-Adjusted` then reports this as a [structured field dictionary (RFC 8941)](https://www.rfc-editor.org/rfc/rfc8941#name-dictionaries); the header is absent when nothing was adjusted. `Access-Control-Expose-Headers` makes it readable for cross-origin clients. Clients should ignore keys they do not know, as more keys may follow.
+
+| Key | Value | Set by | Meaning |
+|-----|-------|--------|---------|
+| `removed-jumps` | Inner list of question ids, e.g. `(3 7)` | Updating, reordering and copying questions; deleting options | Jumps to the question itself or to an earlier question, or jumps of the deleted option or of options that are not options of the question, were removed from the `extraSettings` of these questions, see [Jumps](DataStructure.md#jumps) |
+
+```
+X-Forms-Adjusted: removed-jumps=(3 7)
+```
+
+When more than 100 questions lost jumps, which only a reorder can cause, `removed-jumps` holds no list but the boolean `true`, written as the key alone: `X-Forms-Adjusted: removed-jumps`. The response of the reorder holds the new `extraSettings` of these questions.
 
 ## API changes
 
@@ -49,6 +64,7 @@ This file contains the API-Documentation. For more information on the returned D
 
 ### Other API changes
 
+- Questions can jump to a later question or to the end of the form with the extra settings `goTo` (per answer, on dropdown and radio questions) or `next` (after the question, on the other types with jumps), never both (see [Jumps](DataStructure.md#jumps)). Jumps to questions of other forms are rejected, jumps for options that are not options of the question are removed, and deleting an option removes its jumps. Submissions and submission updates ignore answers to the questions the jumps skip and do not require them, the path ends at an unanswered question with a jump per answer past the following question, and an answer "Other" needs a text where the question has a jump for "Other". Updating, reordering and copying questions removes jumps to the question itself or to an earlier question; the response header `X-Forms-Adjusted` then lists the questions concerned under `removed-jumps` (see [Adjustments by the server](#adjustments-by-the-server)). Copying or importing a form drops such jumps as well, without the header, as these create a new form.
 - In API version 3.0 the following endpoints were introduced/changed:
     - `GET /api/v3/forms/{formId}/questions` to get all questions of a form
     - `GET /api/v3/forms/{formId}/questions/{questionId}` to get a single question
@@ -88,6 +104,7 @@ Returns condensed objects of all Forms beeing owned by the authenticated user.
     "hash": "yWeMwcwCwoqRs8T2",
     "title": "Form 2",
     "expires": 0,
+    "opens": 0,
     "permissions": [
       "edit",
       "results",
@@ -103,6 +120,7 @@ Returns condensed objects of all Forms beeing owned by the authenticated user.
     "hash": "em4djk8B9BpXnkYG",
     "title": "Form 1",
     "expires": 0,
+    "opens": 0,
     "permissions": [
       "edit",
       "results",
@@ -151,6 +169,7 @@ Returns the full-depth object of the requested form (without submissions).
   |-----------|---------|-------------|
   | _formId_ | Integer | ID of the form to request |
 - Response: A full object of the form, including access, questions and options in full depth.
+  Before the opening date (`opens`) of the form, `questions` is empty for users who can neither edit the form nor see its results.
 
 ```
 "data": {
@@ -166,6 +185,7 @@ Returns the full-depth object of the requested form (without submissions).
     "showToAllUsers": false
   },
   "expires": 0,
+  "opens": 0,
   "fileFormat": "csv",
   "fileId": 157,
   "filePath": "foo/bar",
@@ -256,7 +276,7 @@ Creates a clone of a form (without submissions).
   | Parameter | Type | Description |
   |-----------|---------|-------------|
   | _formId_ | Integer | ID of the form to clone |
-- Response: Returns the full object of the new form. See [Request full data of a Form](#request-full-data-of-a-form)
+- Response: Returns the full object of the new form. See [Request full data of a Form](#request-full-data-of-a-form). The jumps of the copied questions point at the copied questions and options; jumps whose target or option was not copied, jumps that would go to the question itself or to an earlier question, and `goTo` or `next` on a question type without it, are dropped, without the header `X-Forms-Adjusted` (see [Jumps](DataStructure.md#jumps)).
 
 ```
 See section 'Request full data of a form'.
@@ -281,6 +301,8 @@ Update a single or multiple properties of a form-object. Concerns **only** the F
     - To transfer the ownership of a form to another user, you must only send a single _keyValuePair_ containing the key `ownerId` and the user id of the new owner.
     - To link a file for submissions, the _keyValuePairs_ need to contain the keys `path` and `fileFormat`
     - To unlink a file for submissions, the _keyValuePairs_ need to contain the keys `fileId` and `fileFormat` need to contain the value `null`
+    - `opens` and `expires` must be non-negative unix timestamps, `0` means not set
+    - If both `opens` and `expires` are set (not `0`), `opens` must be before `expires`
 - Response: **Status-Code OK**, as well as the id of the updated form.
 
 ```
@@ -314,6 +336,7 @@ Returns the questions and options of the given form (without submissions).
   |-----------|---------|-------------|
   | _formId_ | Integer | ID of the form |
 - Response: An array of all questions of the form including options.
+  Before the opening date (`opens`) of the form, users who can neither edit the form nor see its results get a **Forbidden** response.
 
 ```
 "data": [
@@ -369,8 +392,10 @@ Returns the questions and options of the given form (without submissions).
   | Parameter | Type | Optional | Description |
   |-----------|---------|----------|-------------|
   | _type_ | [QuestionType](DataStructure.md#question-types) | | The question-type of the new question |
+  | _subtype_ | String | yes | _Optional_ The sub type, stored as `extraSettings.questionType`: the cell type for `grid` (`checkbox`, `number` or `radio`), `rating` (a 1 to N scale drawn as icons) or `promoter` (a fixed 0 to 10 scale) for `linearscale`. Any other value is rejected. |
   | _text_ | String | yes | _Optional_ The text of the new question. |
   | _position_ | Integer | yes | _(optional)_ 1-based position to insert the new question. When omitted the question is appended at the end. |
+- Restrictions: A `grid` question needs its cell type as _subtype_. A _subtype_ for a question type without sub types is rejected with **400 Bad Request**.
 - Response: The new question object.
 
 ```
@@ -398,7 +423,9 @@ Returns the requested question and options of the given form (without submission
   |-----------|---------|-------------|
   | _formId_ | Integer | ID of the form |
   | _questionId_ | Integer | ID of the question |
-- Response: An object of the requested question including options.
+ - Response: An object of the requested question including options.
+   Before the opening date (`opens`) of the form, users who can neither edit the form nor see its results get a **Forbidden** response.
+   A deleted question gets a **Not Found** response.
 
 ```
 "data": {
@@ -443,8 +470,11 @@ Update a single or multiple properties of a question-object.
   | Parameter | Type | Description |
   |-----------|---------|-------------|
   | _keyValuePairs_ | Array | Array of key-value pairs to update |
-- Restrictions: It is **not allowed** to update one of the following key-value pairs: _id, formId, order_.
-- Response: **Status-Code OK**, as well as the id of the updated question.
+- Restrictions:
+    - It is **not allowed** to update one of the following key-value pairs: _id, formId, order, type_.
+    - The sub type `extraSettings.questionType` is fixed when the question is created. An `extraSettings` value that adds, removes or changes `questionType` is rejected with **403 Forbidden**, so send the stored `questionType` with every `extraSettings` update.
+    - A promoter score question (`questionType` `promoter`) keeps `optionsLowest` at `0` and `optionsHighest` at `10`; send both with every `extraSettings` update, or it is rejected with **400 Bad Request**.
+- Response: **Status-Code OK**, as well as the id of the updated question. Jumps in `extraSettings` that go to the question itself or to an earlier question are removed before saving (see [Jumps](DataStructure.md#jumps)), and the response header `X-Forms-Adjusted` then holds `removed-jumps=(<question id>)` (see [Adjustments by the server](#adjustments-by-the-server)). Jumps with an invalid structure, `goTo` or `next` on a question type without it, and ids of questions of other forms are rejected with **Status-Code Bad Request** "Invalid extraSettings, will not update." Jumps for options that are not options of the question are removed before saving, with the same header.
 
 ```
 "data": 1
@@ -465,7 +495,8 @@ Reorders all Questions of a single form
   |-----------|---------|-------------|
   | _newOrder_ | Array | Array of **all** Question-IDs, ordered in the desired order |
 - Restrictions: The Array **must** contain all Question-IDs corresponding to the specified form and **must not** contain any duplicates.
-- Response: Array of questionIDs and their corresponding order.
+- Response: Array of questionIDs and their corresponding order. Jumps that would go to the question itself or to an earlier question are removed (see [Jumps](DataStructure.md#jumps)): the questions concerned also carry their new `extraSettings`, and the response header `X-Forms-Adjusted` then lists their ids, e.g. `X-Forms-Adjusted: removed-jumps=(3 7)`, or holds `removed-jumps` alone for more than 100 questions (see [Adjustments by the server](#adjustments-by-the-server)).
+  An id of a deleted question gets a **Not Found** response.
 
 ```
 "data": {
@@ -511,7 +542,7 @@ Creates a clone of a question with all its options.
   | Parameter | Type | Optional | Description |
   |-----------|---------|----------|-------------|
   | _position_ | Integer | yes | _(optional)_ 1-based position to insert the cloned question. When omitted the clone is appended at the end. |
-- Response: Returns cloned question object with the new ID set.
+- Response: Returns cloned question object with the new ID set. Jumps that would go to the clone itself or to an earlier question, for example when it is appended at the end, are removed from its `extraSettings` (see [Jumps](DataStructure.md#jumps)), and the response header `X-Forms-Adjusted` then holds `removed-jumps=(<clone id>)` (see [Adjustments by the server](#adjustments-by-the-server)).
 
 ```
 See section 'Create a new question'.
@@ -534,7 +565,8 @@ Contains only manipulative question-endpoints. To retrieve options, request the 
   | Parameter | Type | Optional | Description |
   |-----------|---------|----------|-------------|
   | _optionTexts_ | Array | | Array of strings containing the new options |
-  | _optionType_ | [Option Types](DataStructure.md#Option-Types) | yes | The option-type to assign to the new options (e.g. `row`). |
+  | _optionType_ | [Option Types](DataStructure.md#Option-Types) | yes | The option-type to assign to the new options (e.g. `row`). Defaults to `choice`. |
+- Restrictions: Options can only be added to `dropdown`, `multiple`, `multiple_unique` and `ranking` questions, with option type `choice`, and to `grid` questions, with option type `row` or `column`. Any other question type or option type is rejected with **400 Bad Request**.
 - Response: The new array of option objects
 
 ```
@@ -582,7 +614,8 @@ Update a single or all properties of an option-object
   | _formId_ | Integer | ID of the form containing the question and option |
   | _questionId_ | Integer | ID of the question, the new option will belong to |
   | _optionId_ | Integer | ID of the option to delete |
-- Response: **Status-Code OK**, as well as the id of the deleted option.
+- Response: **Status-Code OK**, as well as the id of the deleted option. The jumps of the question for this option are removed (see [Jumps](DataStructure.md#jumps)), and the response header `X-Forms-Adjusted` then holds `removed-jumps=(<question id>)` (see [Adjustments by the server](#adjustments-by-the-server)).
+  An option or question that does not exist, and a deleted question, get a **Not Found** response.
 
 ```
 "data": 7
@@ -708,6 +741,7 @@ Get all Submissions to a Form
   | _limit_ | Integer | How many items to get |
   | _offset_ | Integer | How many items to skip for a pagination |
 - Response: An Array of all submissions, sorted as newest first, as well as an array of the corresponding questions.
+  Answers to deleted questions are left out, and the search does not match them.
 
 ```
 "data": {
@@ -811,7 +845,7 @@ Returns all submissions to the form in form of a csv-file.
   |--------------|---------|-------------|
   | _formId_ | Integer | Id of the form to get the submissions for |
   | _fileFormat_ | String | `csv|ods|xlsx` |
-- Response: A Data Download Response containing the headers `Content-Disposition: attachment; filename="Form 1 (responses).csv"` and `Content-Type: text/csv;charset=UTF-8`. The actual data contains all submissions to the referred form, formatted as comma separated and escaped csv. For file format `ods` or `xlsx` the Download Response contains an Open Document Spreadsheet or an Office Open XML Spreadsheet file.
+- Response: A Data Download Response containing the headers `Content-Disposition: attachment; filename="Form 1 (responses).csv"` and `Content-Type: text/csv;charset=UTF-8`. The actual data contains all submissions to the referred form, without answers to deleted questions, formatted as comma separated and escaped csv. For file format `ods` or `xlsx` the Download Response contains an Open Document Spreadsheet or an Office Open XML Spreadsheet file.
 
 ```
 "User display name","Timestamp","Question 1","Question 2"
@@ -873,6 +907,7 @@ Upload a file to a file question before form submission. Each uploaded file is s
   | _files_ | Array of files | Files to upload |
   | _shareHash_ | String | optional, only necessary for uploads on a public share link |
 - Response: **Status-Code OK**, as well as a list of uploaded files.
+  An upload for a question that is not a file question gets a **Bad Request** response, and a deleted question gets a **Not Found** response.
 
 ```
 "data": [
@@ -941,8 +976,11 @@ Store Submission to Database
 - Restrictions: The array of answers has the following structure:
     - QuestionID as key
     - An **array** of values as value --> Even for short Text Answers, wrapped into Array.
-    - For Question-Types with pre-defined answers (`multiple`, `multiple_unique`, `dropdown`), the array contains the corresponding option-IDs.
+    - For Question-Types with pre-defined answers (`multiple`, `multiple_unique`, `dropdown`), the array contains the corresponding option-IDs, each as a number or as a string of exactly its digits, e.g. `12` or `"12"`, but not `"012"` or `" 12"`.
+    - For linear scale questions (`linearscale`), the array contains one value between `optionsLowest` and `optionsHighest`, as a number or as a string of exactly its digits, e.g. `4` or `"4"`, but not `"04"` or `4.0`.
     - For File-Uploads, the array contains objects with `uploadedFileId` and `uploadToken` (both from the [Upload a file] endpoint for the same `questionId`).
+    - Answers to questions that the [jumps](DataStructure.md#jumps) of the answers skip are ignored, and a skipped required question needs no answer. The path ends at a question that has no answer and a jump per answer past the following question, so the questions after an optional one left empty need no answer either.
+    - An answer "Other" is `system-other-answer:` followed by its text. The text must not be empty where the question has a jump for the answer "Other", as the answer decides the path there.
 
 ```
   {
@@ -976,6 +1014,7 @@ Update an existing submission (only allowed when `allowEditSubmissions` is set o
     - The form must have `allowEditSubmissions` enabled.
     - Only the user who created the submission may update it.
     - Answers are validated the same way as on submit.
+    - The answers replace all stored answers of the submission; answers to questions the [jumps](DataStructure.md#jumps) skip are not stored.
 - Response: **Status-Code OK**, as well as the id of the updated submission.
 
 ```
@@ -1024,7 +1063,7 @@ This returns in case the Request is not properly set. This can e.g. include:
 This returns in case the authenticated user is not allowed to access this resource/endpoint. This can e.g. include:
 
 - The user has no write access to the form (only form owner is allowed to edit)
-- The user is not allowed to submit to the form (access-settings, form expired, already submitted)
+- The user is not allowed to submit to the form (access-settings, form not yet open or expired, already submitted)
 
 ```
 "ocs": {

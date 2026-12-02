@@ -5,6 +5,7 @@
 
 <template>
 	<Question
+		ref="rootElement"
 		v-bind="questionProps"
 		:titlePlaceholder="answerType.titlePlaceholder"
 		:warningInvalid="answerType.warningInvalid"
@@ -85,13 +86,15 @@
 		<div
 			class="question__content"
 			role="group"
-			:aria-labelledby="titleId"
-			:aria-describedby="description ? descriptionId : undefined">
+			:aria-labelledby="readOnly ? titleId : undefined"
+			:aria-describedby="readOnly && description ? descriptionId : undefined">
 			<NcDateTimePicker
+				:class="{ 'question__date-picker--preview': !readOnly }"
 				:modelValue="time"
 				:disabled="!readOnly"
 				:format="stringify"
 				:placeholder="datetimePickerPlaceholder"
+				:aria-label="text"
 				:showSecond="false"
 				:type="dateTimePickerType"
 				:disabledDate="disabledDates"
@@ -111,7 +114,7 @@
 <script lang="ts">
 import { t } from '@nextcloud/l10n'
 import moment from '@nextcloud/moment'
-import { computed, defineComponent } from 'vue'
+import { computed, defineComponent, ref } from 'vue'
 import NcActionCheckbox from '@nextcloud/vue/components/NcActionCheckbox'
 import NcActionInput from '@nextcloud/vue/components/NcActionInput'
 import NcDateTimePicker from '@nextcloud/vue/components/NcDateTimePicker'
@@ -154,7 +157,8 @@ export default defineComponent({
 	emits: [...QUESTION_EMITS, 'update:values'],
 
 	setup(props, { emit }) {
-		const question = useQuestion(props, { emit })
+		const rootElement = ref<{ $el?: HTMLElement } | null>(null)
+		const question = useQuestion(props, { emit, rootElement })
 		const values = computed(() => {
 			return props.values as Array<string | undefined>
 		})
@@ -459,6 +463,7 @@ export default defineComponent({
 
 		return {
 			...question,
+			rootElement,
 			extraSettingsFormatter: {
 				stringify: stringifyDate,
 				parse: parseTimestampToDate,
@@ -499,16 +504,8 @@ export default defineComponent({
 </script>
 
 <style lang="scss" scoped>
-.mx-datepicker {
-	width: 100%;
-	max-width: 300px;
-
-	&.disabled {
-		inset-inline-start: -12px;
-	}
-
-	:deep(.mx-input) {
-		height: var(--default-clickable-area) !important;
-	}
+.question__date-picker--preview {
+	width: calc(100% - var(--default-clickable-area));
+	margin-inline-start: -12px;
 }
 </style>

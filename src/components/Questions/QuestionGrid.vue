@@ -5,6 +5,7 @@
 
 <template>
 	<Question
+		ref="rootElement"
 		v-bind="questionProps"
 		:titlePlaceholder="answerType.titlePlaceholder"
 		:warningInvalid="answerType.warningInvalid"
@@ -45,7 +46,8 @@
 										:aria-invalid="hasError ? 'true' : undefined"
 										:modelValue="values[row.id]"
 										:value="column.id.toString()"
-										:name="`${row.id}-answer`"
+										:name="`${id}-${row.id}-answer`"
+										:aria-label="`${row.text}, ${column.text}`"
 										type="radio"
 										@update:modelValue="
 											onChangeCheckboxRadio(row.id, $event)
@@ -60,7 +62,8 @@
 										:aria-invalid="hasError ? 'true' : undefined"
 										:modelValue="values[row.id] || []"
 										:value="column.id.toString()"
-										:name="`${row.id}-answer`"
+										:name="`${id}-${row.id}-answer`"
+										:aria-label="`${row.text}, ${column.text}`"
 										type="checkbox"
 										@update:modelValue="
 											onChangeCheckboxRadio(row.id, $event)
@@ -70,6 +73,8 @@
 								<template v-if="questionType === 'number'">
 									<NcInputField
 										type="number"
+										labelOutside
+										:aria-label="`${row.text}, ${column.text}`"
 										:modelValue="plainValues[row.id][column.id]"
 										@update:modelValue="
 											onChangeTextNumber(
@@ -225,7 +230,8 @@ export default defineComponent({
 	emits: [...QUESTION_EMITS, ...QUESTION_MULTIPLE_EMITS, 'update:values'],
 
 	setup(props, { emit }) {
-		const question = useQuestion(props, { emit })
+		const rootElement = ref<{ $el?: HTMLElement } | null>(null)
+		const question = useQuestion(props, { emit, rootElement })
 		const input = ref<
 			Array<{
 				focus?: () => void
@@ -384,6 +390,7 @@ export default defineComponent({
 
 		return {
 			...question,
+			rootElement,
 			...questionMultiple,
 			columns,
 			input,

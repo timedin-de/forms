@@ -17,11 +17,12 @@
 - **🙋 Get involved!** We have lots of stuff planned like more question types, collaboration on forms, [and much more](https://github.com/nextcloud/forms/milestones)!
 	]]></description>
 
-	<version>5.5.0-dev</version>
+	<version>6.0.0-dev</version>
 	<licence>AGPL-3.0-or-later</licence>
 
 	<author>Affan Hussain</author>
 	<author>Ajfar Huq</author>
+	<author>Andy Scherzinger</author>
 	<author>Christian Hartmann</author>
 	<author>Ferdinand Thiessen</author>
 	<author>Hamza Mahjoubi</author>
@@ -61,7 +62,7 @@
 	<screenshot>https://raw.githubusercontent.com/nextcloud/forms/main/screenshots/forms3.png</screenshot>
 
 	<dependencies>
-		<nextcloud min-version="33" max-version="35" />
+		<nextcloud min-version="33" max-version="36" />
 	</dependencies>
 
 	<background-jobs>

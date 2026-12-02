@@ -61,7 +61,19 @@ export interface FormsQuestionExtraSettings {
 	fileFormats?: string[]
 	fileMaxFiles?: number
 	fileMaxSize?: number
+	goTo?: FormsJump[]
+	next?: FormsJumpTarget
 	[key: string]: unknown
+}
+
+/** A later question by id, or the end of the form */
+export type FormsJumpTarget = number | 'submit'
+
+/** Where an answer leads: an option or the answer "Other" */
+export interface FormsJump {
+	optionId?: number
+	other?: true
+	target: FormsJumpTarget
 }
 
 export interface FormsQuestion {
@@ -95,6 +107,7 @@ export interface FormsForm {
 	created: number
 	access: FormsAccess | Record<string, unknown>
 	expires: number
+	opens: number
 	fileFormat?: string | null
 	fileId?: number | null
 	filePath?: string | null
@@ -136,7 +149,10 @@ export interface MaxStringLengths {
 	[key: string]: number
 }
 
-export type GridQuestionValues = Record<number, number | number[]>
+export type GridQuestionValues = Record<
+	number,
+	number | string | (number | string)[] | Record<number, number | string>
+>
 
 /** Statistics for a single option in a countable question (e.g., multiple choice, checkboxes) */
 export interface OptionStats extends FormsOption {

@@ -5,6 +5,7 @@
 
 <template>
 	<Question
+		ref="rootElement"
 		v-bind="questionProps"
 		:titlePlaceholder="answerType.titlePlaceholder"
 		:warningInvalid="answerType.warningInvalid"
@@ -40,7 +41,7 @@
 				:options="choices"
 				:searchable="false"
 				label="text"
-				:aria-label-combobox="selectOptionPlaceholder"
+				:aria-label-combobox="text"
 				:aria-errormessage="hasError ? errorId : undefined"
 				:aria-invalid="hasError ? 'true' : undefined"
 				@invalid.prevent="validate"
@@ -84,7 +85,21 @@
 						@focusNext="focusNextInput"
 						@moveUp="onOptionMoveUp(index, OptionType.Choice)"
 						@moveDown="onOptionMoveDown(index, OptionType.Choice)"
-						@tabbedOut="checkValidOption" />
+						@tabbedOut="checkValidOption">
+						<template v-if="jumps.showTargets && !answer.local" #default>
+							<JumpTargetSelect
+								:modelValue="
+									jumps.getTarget({ optionId: answer.id })
+								"
+								:options="jumps.targetOptions"
+								:ariaLabelCombobox="
+									jumps.getTargetLabel(answer.text)
+								"
+								@update:modelValue="
+									jumps.setTarget({ optionId: answer.id }, $event)
+								" />
+						</template>
+					</AnswerInput>
 				</TransitionGroup>
 			</Draggable>
 		</template>
@@ -113,6 +128,7 @@ import NcLoadingIcon from '@nextcloud/vue/components/NcLoadingIcon'
 import NcSelect from '@nextcloud/vue/components/NcSelect'
 import OptionInputDialog from '../OptionInputDialog.vue'
 import AnswerInput from './AnswerInput.vue'
+import JumpTargetSelect from './JumpTargetSelect.vue'
 import Question from './Question.vue'
 import {
 	QUESTION_EMITS,
@@ -138,15 +154,19 @@ export default defineComponent({
 		NcSelect,
 		OptionInputDialog,
 		Question,
+		JumpTargetSelect,
 	},
 
 	props: QUESTION_PROPS,
 	emits: [...QUESTION_EMITS, ...QUESTION_MULTIPLE_EMITS, 'update:values'],
 
 	setup(props, { emit }) {
-		const question = useQuestion(props, { emit })
+		const rootElement = ref<{ $el?: HTMLElement } | null>(null)
+		const question = useQuestion(props, { emit, rootElement })
 		const values = computed<Array<number | string>>(() => {
-			return Array.isArray(props.values) ? props.values : []
+			return Array.isArray(props.values)
+				? (props.values as Array<number | string>)
+				: []
 		})
 		const input = ref<
 			Array<{
@@ -246,6 +266,7 @@ export default defineComponent({
 
 		return {
 			...question,
+			rootElement,
 			...questionMultiple,
 			input,
 			choices,

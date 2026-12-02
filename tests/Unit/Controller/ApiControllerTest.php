@@ -29,12 +29,15 @@ function is_uploaded_file(string|bool|null $filename) {
 
 namespace OCA\Forms\Tests\Unit\Controller;
 
+use OCA\Forms\AuditLog\AuditLogger;
+use OCA\Forms\AuditLog\Operation;
 use OCA\Forms\BackgroundJob\SyncSubmissionsWithLinkedFileJob;
 use OCA\Forms\Constants;
 use OCA\Forms\Controller\ApiController;
 use OCA\Forms\Db\AnswerMapper;
 use OCA\Forms\Db\Form;
 use OCA\Forms\Db\FormMapper;
+use OCA\Forms\Db\Option;
 use OCA\Forms\Db\OptionMapper;
 use OCA\Forms\Db\Question;
 use OCA\Forms\Db\QuestionMapper;
@@ -43,10 +46,14 @@ use OCA\Forms\Db\SubmissionMapper;
 use OCA\Forms\Db\UploadedFile;
 use OCA\Forms\Db\UploadedFileMapper;
 use OCA\Forms\Exception\NoSuchFormException;
+use OCA\Forms\Helper\FilePathHelper;
 use OCA\Forms\Service\ConfigService;
 use OCA\Forms\Service\ConfirmationEmailService;
 use OCA\Forms\Service\FormsService;
 use OCA\Forms\Service\SubmissionService;
+use OCA\Forms\Tests\Unit\AuditLog\AuditEvents;
+use OCA\Forms\Tests\Unit\UserFolderMockTrait;
+use OCP\App\IAppManager;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\DataDownloadResponse;
@@ -55,6 +62,7 @@ use OCP\AppFramework\OCS\OCSBadRequestException;
 use OCP\AppFramework\OCS\OCSForbiddenException;
 use OCP\AppFramework\OCS\OCSNotFoundException;
 use OCP\BackgroundJob\IJobList;
+use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Files\File;
 use OCP\Files\Folder;
 use OCP\Files\IMimeTypeDetector;
@@ -65,14 +73,18 @@ use OCP\IRequest;
 use OCP\IUser;
 use OCP\IUserManager;
 use OCP\IUserSession;
+use OCP\Log\Audit\CriticalActionPerformedEvent;
 use OCP\Security\ISecureRandom;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Test\TestCase;
 
 class ApiControllerTest extends TestCase {
+	use UserFolderMockTrait;
+
 	private ApiController $apiController;
 	private AnswerMapper|MockObject $answerMapper;
+	private FilePathHelper|MockObject $filePathHelper;
 	private FormMapper|MockObject $formMapper;
 	private OptionMapper|MockObject $optionMapper;
 	private QuestionMapper|MockObject $questionMapper;
@@ -83,6 +95,7 @@ class ApiControllerTest extends TestCase {
 	private SubmissionService|MockObject $submissionService;
 	private LoggerInterface|MockObject $logger;
 	private IRequest|MockObject $request;
+	private IAppManager|MockObject $appManager;
 	private IUserManager|MockObject $userManager;
 	private IL10N|MockObject $l10n;
 	private IRootFolder|MockObject $storage;
@@ -90,9 +103,13 @@ class ApiControllerTest extends TestCase {
 	private IMimeTypeDetector|MockObject $mimeTypeDetector;
 	private IJobList|MockObject $jobList;
 	private ISecureRandom|MockObject $secureRandom;
+	private IEventDispatcher|MockObject $eventDispatcher;
+	/** @var list<object> */
+	private array $dispatchedEvents = [];
 
 	public function setUp(): void {
 		$this->answerMapper = $this->createMock(AnswerMapper::class);
+		$this->filePathHelper = $this->createMock(FilePathHelper::class);
 		$this->formMapper = $this->createMock(FormMapper::class);
 		$this->optionMapper = $this->createMock(OptionMapper::class);
 		$this->questionMapper = $this->createMock(QuestionMapper::class);
@@ -103,6 +120,7 @@ class ApiControllerTest extends TestCase {
 		$this->submissionService = $this->createMock(SubmissionService::class);
 		$this->logger = $this->createMock(LoggerInterface::class);
 		$this->request = $this->createMock(IRequest::class);
+		$this->appManager = $this->createMock(IAppManager::class);
 		$this->userManager = $this->createMock(IUserManager::class);
 		$this->l10n = $this->createMock(IL10N::class);
 		$this->l10n->expects($this->any())
@@ -114,12 +132,19 @@ class ApiControllerTest extends TestCase {
 		$this->jobList = $this->createMock(IJobList::class);
 		$this->secureRandom = $this->createMock(ISecureRandom::class);
 		$this->secureRandom->method('generate')->willReturn('abcdefghijklmnopqrstuvwxyz012345');
+		$this->dispatchedEvents = [];
+		$this->eventDispatcher = $this->createMock(IEventDispatcher::class);
+		$this->eventDispatcher->method('dispatchTyped')
+			->willReturnCallback(function (object $event): void {
+				$this->dispatchedEvents[] = $event;
+			});
 
 		$this->apiController = new ApiController(
 			'forms',
 			$this->request,
 			$this->createUserSession(),
 			$this->answerMapper,
+			$this->filePathHelper,
 			$this->formMapper,
 			$this->optionMapper,
 			$this->questionMapper,
@@ -130,13 +155,33 @@ class ApiControllerTest extends TestCase {
 			$this->submissionService,
 			$this->l10n,
 			$this->logger,
+			$this->appManager,
 			$this->userManager,
 			$this->storage,
 			$this->uploadedFileMapper,
 			$this->mimeTypeDetector,
 			$this->jobList,
 			$this->secureRandom,
+			new AuditLogger($this->eventDispatcher),
 		);
+	}
+
+	private function expectNoAuditLog(): void {
+		$this->eventDispatcher->expects($this->never())->method('dispatchTyped');
+	}
+
+	/**
+	 * @param list<array{Operation, string, array<string, mixed>}> $expected operation, message and parameters of each audit log entry, in order
+	 */
+	private function assertAuditLogged(array $expected): void {
+		$events = array_values(array_filter($this->dispatchedEvents, static fn (object $event): bool => $event instanceof CriticalActionPerformedEvent));
+		$this->assertSame(
+			array_map(static fn (array $entry): array => [$entry[1], $entry[2]], $expected),
+			array_map(static fn (CriticalActionPerformedEvent $event): array => [$event->getLogMessage(), $event->getParameters()], $events),
+		);
+		foreach ($events as $i => $event) {
+			$this->assertTrue(AuditEvents::hasOperation($event, $expected[$i][0]->value));
+		}
 	}
 
 	/**
@@ -422,6 +467,7 @@ class ApiControllerTest extends TestCase {
 			->with($form)
 			->willReturn([Constants::PERMISSION_SUBMIT]);
 
+		$this->expectNoAuditLog();
 		$this->expectException(NoSuchFormException::class);
 		$this->apiController->getSubmissions(1, fileFormat: 'csv');
 	}
@@ -454,6 +500,9 @@ class ApiControllerTest extends TestCase {
 			->willReturn($fileName);
 
 		$this->assertEquals(new DataDownloadResponse($csv, $fileName, 'text/csv'), $this->apiController->getSubmissions(1, fileFormat: 'csv'));
+		$this->assertAuditLogged([
+			[Operation::ResultsDownloaded, 'Results of form %s were downloaded as %s', ['formId' => 1, 'fileFormat' => 'csv']],
+		]);
 	}
 
 	public function testExportSubmissionsToCloud_invalidForm() {
@@ -482,9 +531,43 @@ class ApiControllerTest extends TestCase {
 
 		$this->submissionService->expects($this->never())
 			->method('writeFileToCloud');
+		$this->expectNoAuditLog();
 
 		$this->expectException(OCSForbiddenException::class);
 		$this->apiController->exportSubmissionsToCloud(1, '/', 'csv');
+	}
+
+	public function testExportSubmissionsToCloud(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->expects($this->once())
+			->method('getFormIfAllowed')
+			->with(1, Constants::PERMISSION_RESULTS)
+			->willReturn($form);
+		$this->formsService->expects($this->once())
+			->method('getPermissions')
+			->with($form)
+			->willReturn([Constants::PERMISSION_SUBMIT, Constants::PERMISSION_RESULTS]);
+
+		$file = $this->createMock(File::class);
+		$file->method('getId')->willReturn(42);
+		$file->method('getName')->willReturn('Form 1 (responses).xlsx');
+		$this->submissionService->expects($this->once())
+			->method('writeFileToCloud')
+			->with($form, '/Exports', 'xlsx')
+			->willReturn($file);
+
+		$this->assertEquals(new DataResponse('Form 1 (responses).xlsx'), $this->apiController->exportSubmissionsToCloud(1, '/Exports', 'xlsx'));
+		$this->assertAuditLogged([
+			[Operation::ResultsExported, 'Results of form %s were exported to file %s', [
+				'formId' => 1,
+				'fileId' => 42,
+				'fileName' => 'Form 1 (responses).xlsx',
+				'fileFormat' => 'xlsx',
+			]],
+		]);
 	}
 
 	public function testCreateNewForm_notAllowed() {
@@ -510,6 +593,7 @@ class ApiControllerTest extends TestCase {
 					'showToAllUsers' => false,
 				],
 				'expires' => 0,
+				'opens' => 0,
 				'isAnonymous' => false,
 				'submitMultiple' => false,
 				'showExpiration' => false,
@@ -540,6 +624,9 @@ class ApiControllerTest extends TestCase {
 		$this->formsService->expects($this->once())
 			->method('generateFormHash')
 			->willReturn('formHash');
+		$this->formsService->expects($this->once())
+			->method('getForm')
+			->willReturn([]);
 		$expected = $expectedForm;
 		$expected['id'] = null;
 		// TODO fix test, currently unset because behaviour has changed
@@ -553,6 +640,9 @@ class ApiControllerTest extends TestCase {
 				return $form;
 			});
 		$this->assertEquals(new DataResponse([], Http::STATUS_CREATED), $this->apiController->newForm());
+		$this->assertAuditLogged([
+			[Operation::FormCreated, 'Form %s was created by "%s"', ['formId' => 7, 'ownerId' => 'currentUser', 'sourceFormId' => null]],
+		]);
 	}
 
 	public static function dataCloneForm_exceptions() {
@@ -586,6 +676,7 @@ class ApiControllerTest extends TestCase {
 			->method('getFormIfAllowed')
 			->with(7, Constants::PERMISSION_EDIT)
 			->willReturnCallback($callback);
+		$this->expectNoAuditLog();
 		$this->expectException($exception);
 		$this->apiController->newForm(7);
 	}
@@ -605,6 +696,7 @@ class ApiControllerTest extends TestCase {
 					'ownerId' => 'currentUser',
 					'description' => '',
 					'expires' => 0,
+					'opens' => 1700000000,
 					'isAnonymous' => false,
 					'submitMultiple' => false,
 					'showExpiration' => false
@@ -620,6 +712,7 @@ class ApiControllerTest extends TestCase {
 					'ownerId' => 'currentUser',
 					'description' => '',
 					'expires' => 0,
+					'opens' => 0,
 					'isAnonymous' => false,
 					'submitMultiple' => false,
 					'showExpiration' => false
@@ -646,14 +739,17 @@ class ApiControllerTest extends TestCase {
 			->method('generateFormHash')
 			->willReturn('new hash');
 
-		$read = $oldForm->read();
-		unset($read['id']);
+		$this->formsService->expects($this->once())
+			->method('getForm')
+			->willReturn([]);
+
 		$this->formMapper->expects($this->once())
 			->method('insert')
 			->with(self::callback(function ($form) {
 				self::assertInstanceOf(Form::class, $form);
 				self::assertNull($form->getId());
 				self::assertEquals($form->getHash(), 'new hash');
+				self::assertSame(0, $form->getOpens());
 				$form->setId(14);
 				return true;
 			}));
@@ -664,6 +760,9 @@ class ApiControllerTest extends TestCase {
 			->willReturn([]);
 
 		$this->assertEquals(new DataResponse([], Http::STATUS_CREATED), $this->apiController->newForm(7));
+		$this->assertAuditLogged([
+			[Operation::FormCreated, 'Form %s was created by "%s" as a copy of form %s', ['formId' => 14, 'ownerId' => 'currentUser', 'sourceFormId' => 7]],
+		]);
 	}
 
 	private function formAccess(bool $hasUserAccess = true, bool $hasFormExpired = false, bool $canSubmit = true) {
@@ -685,7 +784,7 @@ class ApiControllerTest extends TestCase {
 		$form->setId(1);
 		$form->setHash('hash');
 		$form->setOwnerId('currentUser');
-		$question = Question::fromParams(['formId' => 1]);
+		$question = Question::fromParams(['formId' => 1, 'type' => Constants::ANSWER_TYPE_FILE]);
 
 		$this->formsService->expects($this->once())
 			->method('loadFormForSubmission')
@@ -714,7 +813,7 @@ class ApiControllerTest extends TestCase {
 
 		\OCA\Forms\Controller\is_uploaded_file(true);
 
-		$userFolder = $this->createMock(Folder::class);
+		$userFolder = $this->createUserFolderMock();
 		$userFolder->expects($this->once())
 			->method('nodeExists')
 			->willReturn(true);
@@ -743,6 +842,48 @@ class ApiControllerTest extends TestCase {
 			->with('currentUser')
 			->willReturn($userFolder);
 
+		$this->apiController->uploadFiles(1, 10, '');
+	}
+
+	public static function dataUploadFilesNoFileQuestion(): array {
+		return [
+			'short question' => [Constants::ANSWER_TYPE_SHORT, false, OCSBadRequestException::class],
+			'deleted file question' => [Constants::ANSWER_TYPE_FILE, true, OCSNotFoundException::class],
+		];
+	}
+
+	/**
+	 * @dataProvider dataUploadFilesNoFileQuestion
+	 */
+	public function testUploadFilesNoFileQuestion(string $type, bool $deleted, string $exception): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setHash('hash');
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('loadFormForSubmission')
+			->with(1)
+			->willReturn($form);
+		$this->formsService->method('canSubmit')
+			->willReturn(true);
+		$lookup = $this->questionMapper->method('findById')->with(10);
+		if ($deleted) {
+			$lookup->willThrowException(new DoesNotExistException('Question is deleted'));
+		} else {
+			$lookup->willReturn(Question::fromParams(['formId' => 1, 'type' => $type]));
+		}
+		$this->request->method('getUploadedFile')
+			->with('files')
+			->willReturn([
+				'size' => [100],
+				'tmp_name' => [tempnam('/tmp', 'test')],
+				'name' => ['file.txt'],
+				'error' => [0],
+			]);
+		$this->storage->expects($this->never())
+			->method('getUserFolder');
+
+		$this->expectException($exception);
 		$this->apiController->uploadFiles(1, 10, '');
 	}
 
@@ -788,7 +929,7 @@ class ApiControllerTest extends TestCase {
 
 		$answers = [
 			1 => ['3'],
-			2 => ['2', '5', Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX . 'other answer'],
+			2 => ['2', '5', Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX . 'other answer ' . Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX],
 			3 => ['short anwer'],
 			4 => [['uploadedFileId' => 100, 'uploadToken' => 'valid-upload-token']],
 			5 => ['ignore unknown question'],
@@ -803,6 +944,11 @@ class ApiControllerTest extends TestCase {
 			->method('getQuestions')
 			->with(1)
 			->willReturn($questions);
+
+		$this->submissionService->expects($this->once())
+			->method('validateSubmission')
+			->with($questions, $answers, 'admin', 1)
+			->willReturnArgument(1);
 
 		$this->formAccess();
 
@@ -827,7 +973,7 @@ class ApiControllerTest extends TestCase {
 						}
 						break;
 					case 2:
-						if (!in_array($answer->getText(), ['other answer', 'test id 2'])) {
+						if (!in_array($answer->getText(), ['other answer ' . Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX, 'test id 2'], true)) {
 							return false;
 						}
 						break;
@@ -848,7 +994,7 @@ class ApiControllerTest extends TestCase {
 			->method('add')
 			->with(SyncSubmissionsWithLinkedFileJob::class, ['form_id' => 1]);
 
-		$userFolder = $this->createMock(Folder::class);
+		$userFolder = $this->createUserFolderMock();
 		$userFolder->expects($this->once())
 			->method('nodeExists')
 			->willReturn(true);
@@ -878,6 +1024,26 @@ class ApiControllerTest extends TestCase {
 			->willReturn($userFolder);
 
 		$this->apiController->newSubmission(1, $answers, '');
+	}
+
+	public function testNewSubmission_storesNoAnswersWhenAnOptionalQuestionWithJumpsIsLeftEmpty() {
+		$form = new Form();
+		$form->setId(1);
+		$form->setHash('hash');
+		$form->setOwnerId('admin');
+
+		$this->formsService->method('loadFormForSubmission')->willReturn($form);
+		$this->formsService->method('getQuestions')->willReturn([
+			['id' => 1, 'type' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE, 'text' => 'q1', 'isRequired' => false, 'options' => [['id' => 10, 'text' => 'A'], ['id' => 11, 'text' => 'B']], 'extraSettings' => ['goTo' => [['optionId' => 10, 'target' => 3], ['optionId' => 11, 'target' => 'submit']]]],
+			['id' => 2, 'type' => Constants::ANSWER_TYPE_SHORT, 'text' => 'q2', 'isRequired' => true, 'options' => [], 'extraSettings' => []],
+			['id' => 3, 'type' => Constants::ANSWER_TYPE_SHORT, 'text' => 'q3', 'isRequired' => true, 'options' => [], 'extraSettings' => []],
+		]);
+		$this->formAccess();
+		$this->submissionMapper->expects($this->once())->method('insert');
+		$this->answerMapper->expects($this->never())->method('insert');
+
+		$response = $this->apiController->newSubmission(1, [2 => ['Rex']], '');
+		$this->assertSame(201, $response->getStatus());
 	}
 
 	public function testNewSubmission_formNotFound() {
@@ -987,6 +1153,10 @@ class ApiControllerTest extends TestCase {
 			->with(1, Constants::PERMISSION_RESULTS_DELETE)
 			->willReturn($form);
 
+		$this->submissionMapper->expects($this->never())
+			->method('deleteById');
+		$this->expectNoAuditLog();
+
 		$this->expectException(OCSForbiddenException::class);
 		$this->apiController->deleteSubmission(1, 42);
 	}
@@ -1019,14 +1189,23 @@ class ApiControllerTest extends TestCase {
 			->method('deleteById')
 			->with($form, 42);
 
+		$this->jobList->expects($this->once())
+			->method('add')
+			->with(SyncSubmissionsWithLinkedFileJob::class, ['form_id' => 1]);
+
 		$this->assertEquals(new DataResponse(42), $this->apiController->deleteSubmission(1, 42));
+		$this->assertAuditLogged([
+			[Operation::SubmissionDeleted, 'Submission %s of form %s by "%s" was deleted', ['submissionId' => 42, 'formId' => 1, 'submissionUserId' => 'respondent']],
+		]);
 	}
 
 	public static function dataTestDeletePermission() {
 		return [
 			[
 				[
+					'id' => 42,
 					'formId' => 1,
+					'userId' => 'respondent',
 				],
 				[
 					'id' => 1,
@@ -1041,7 +1220,8 @@ class ApiControllerTest extends TestCase {
 					'expires' => 0,
 					'isAnonymous' => false,
 					'submitMultiple' => false,
-					'showExpiration' => false
+					'showExpiration' => false,
+					'fileId' => 100,
 				],
 			]
 		];
@@ -1084,6 +1264,7 @@ class ApiControllerTest extends TestCase {
 		$this->submissionMapper
 			->expects($this->never())
 			->method('deleteByForm');
+		$this->expectNoAuditLog();
 
 		$this->expectException(OCSForbiddenException::class);
 		$this->apiController->deleteAllSubmissions(1);
@@ -1107,6 +1288,7 @@ class ApiControllerTest extends TestCase {
 			'isAnonymous' => false,
 			'submitMultiple' => false,
 			'showExpiration' => false,
+			'fileId' => 100,
 		]);
 
 		$this->formsService
@@ -1124,7 +1306,14 @@ class ApiControllerTest extends TestCase {
 			->method('deleteByForm')
 			->with(1);
 
+		$this->jobList->expects($this->once())
+			->method('add')
+			->with(SyncSubmissionsWithLinkedFileJob::class, ['form_id' => 1]);
+
 		$this->assertEquals(new DataResponse(1), $this->apiController->deleteAllSubmissions(1));
+		$this->assertAuditLogged([
+			[Operation::SubmissionsDeletedAll, 'All submissions of form %s were deleted', ['formId' => 1]],
+		]);
 	}
 
 	/**
@@ -1162,7 +1351,14 @@ class ApiControllerTest extends TestCase {
 			->method('deleteByForm')
 			->with(1);
 
+		// Form is not linked to a file, so no sync job should be queued
+		$this->jobList->expects($this->never())
+			->method('add');
+
 		$this->assertEquals(new DataResponse(1), $this->apiController->deleteAllSubmissions(1));
+		$this->assertAuditLogged([
+			[Operation::SubmissionsDeletedAll, 'All submissions of form %s were deleted', ['formId' => 1]],
+		]);
 	}
 
 	public function testUpdateFormAllowsValidConfirmationEmailQuestionId(): void {
@@ -1185,6 +1381,7 @@ class ApiControllerTest extends TestCase {
 
 		$this->assertEquals(new DataResponse(1), $this->apiController->updateForm(1, ['confirmationEmailQuestionId' => 7]));
 		$this->assertSame(7, $form->getConfirmationEmailQuestionId());
+		$this->assertAuditLogged([]);
 	}
 
 	public static function dataUpdateFormRejectsForbiddenKeys(): array {
@@ -1214,6 +1411,7 @@ class ApiControllerTest extends TestCase {
 			->willReturn($form);
 
 		$this->formMapper->expects($this->never())->method('update');
+		$this->expectNoAuditLog();
 
 		$this->expectException(OCSForbiddenException::class);
 		$this->apiController->updateForm(1, $keyValuePairs);
@@ -1249,6 +1447,540 @@ class ApiControllerTest extends TestCase {
 
 		$this->expectException(OCSBadRequestException::class);
 		$this->apiController->updateForm(1, ['confirmationEmailQuestionId' => 7]);
+	}
+
+	public static function dataChangeDeletedQuestion(): array {
+		return [
+			'update question' => ['updateQuestion', [1, 7, ['text' => 'New text']], OCSNotFoundException::class],
+			'new option' => ['newOption', [1, 7, ['New option']], OCSNotFoundException::class],
+			'update option' => ['updateOption', [1, 7, 3, ['text' => 'New text']], OCSNotFoundException::class],
+			'delete option' => ['deleteOption', [1, 7, 3], OCSNotFoundException::class],
+			'reorder options' => ['reorderOptions', [1, 7, [3]], OCSNotFoundException::class],
+		];
+	}
+
+	/**
+	 * @dataProvider dataChangeDeletedQuestion
+	 */
+	public function testChangeDeletedQuestion(string $method, array $arguments, string $exception): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService
+			->method('getFormIfAllowed')
+			->with(1, Constants::PERMISSION_EDIT)
+			->willReturn($form);
+		$this->formsService
+			->method('isFormArchived')
+			->with($form)
+			->willReturn(false);
+		$this->questionMapper
+			->method('findById')
+			->with(7)
+			->willThrowException(new DoesNotExistException('Question not found'));
+		$this->optionMapper
+			->method('findById')
+			->with(3)
+			->willReturn(\OCA\Forms\Db\Option::fromParams(['id' => 3, 'questionId' => 7]));
+		$this->questionMapper->expects($this->never())->method('update');
+		$this->optionMapper->expects($this->never())->method('insert');
+		$this->optionMapper->expects($this->never())->method('update');
+		$this->optionMapper->expects($this->never())->method('delete');
+		$this->formMapper->expects($this->never())->method('update');
+
+		$this->expectException($exception);
+		$this->apiController->$method(...$arguments);
+	}
+
+	public static function dataNewOptionOptionType(): array {
+		return [
+			'short text' => [Constants::ANSWER_TYPE_SHORT, 'choice', false],
+			'long text' => [Constants::ANSWER_TYPE_LONG, 'choice', false],
+			'date' => [Constants::ANSWER_TYPE_DATE, 'choice', false],
+			'file' => [Constants::ANSWER_TYPE_FILE, 'choice', false],
+			'linear scale' => [Constants::ANSWER_TYPE_LINEARSCALE, 'choice', false],
+			'dropdown with a row' => [Constants::ANSWER_TYPE_DROPDOWN, 'row', false],
+			'grid with a choice' => [Constants::ANSWER_TYPE_GRID, 'choice', false],
+			'grid without option type' => [Constants::ANSWER_TYPE_GRID, null, false],
+			'dropdown' => [Constants::ANSWER_TYPE_DROPDOWN, 'choice', true],
+			'dropdown without option type' => [Constants::ANSWER_TYPE_DROPDOWN, null, true],
+			'checkboxes' => [Constants::ANSWER_TYPE_MULTIPLE, 'choice', true],
+			'radio buttons' => [Constants::ANSWER_TYPE_MULTIPLEUNIQUE, 'choice', true],
+			'ranking' => [Constants::ANSWER_TYPE_RANKING, 'choice', true],
+			'grid row' => [Constants::ANSWER_TYPE_GRID, 'row', true],
+			'grid column' => [Constants::ANSWER_TYPE_GRID, 'column', true],
+		];
+	}
+
+	/**
+	 * @dataProvider dataNewOptionOptionType
+	 */
+	public function testNewOptionOptionType(string $questionType, ?string $optionType, bool $allowed): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(1);
+		$question->setType($questionType);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->optionMapper->method('findByQuestion')->willReturn([]);
+
+		if (!$allowed) {
+			$this->optionMapper->expects($this->never())->method('insert');
+			$this->expectException(OCSBadRequestException::class);
+		} else {
+			$this->optionMapper->expects($this->once())
+				->method('insert')
+				->with($this->callback(fn (Option $option): bool => $option->getOptionType() === ($optionType ?? Constants::OPTION_TYPE_CHOICE)))
+				->willReturnArgument(0);
+		}
+
+		$response = $this->apiController->newOption(1, 7, ['Coffee'], $optionType);
+		$this->assertSame(Http::STATUS_CREATED, $response->getStatus());
+	}
+
+	public function testUpdateQuestionRejectsTypeChange(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setType(Constants::ANSWER_TYPE_SHORT);
+
+		$this->formsService
+			->method('getFormIfAllowed')
+			->with(1, Constants::PERMISSION_EDIT)
+			->willReturn($form);
+		$this->formsService
+			->method('isFormArchived')
+			->with($form)
+			->willReturn(false);
+
+		$this->questionMapper->expects($this->once())
+			->method('findById')
+			->with(7)
+			->willReturn($question);
+		$this->questionMapper->expects($this->never())->method('update');
+		$this->formMapper->expects($this->never())->method('update');
+
+		$this->expectException(OCSForbiddenException::class);
+		$this->apiController->updateQuestion(1, 7, ['type' => Constants::ANSWER_TYPE_LONG]);
+	}
+
+	public function testUpdateQuestionRemovesJumpsToTheQuestionItselfOrAnEarlierQuestion(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$first = new Question();
+		$first->setId(6);
+		$first->setFormId(1);
+		$first->setOrder(1);
+		$first->setType(Constants::ANSWER_TYPE_SHORT);
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(2);
+		$question->setType(Constants::ANSWER_TYPE_MULTIPLEUNIQUE);
+
+		$deleted = new Question();
+		$deleted->setId(5);
+		$deleted->setFormId(1);
+		$deleted->setOrder(0);
+		$deleted->setType(Constants::ANSWER_TYPE_SHORT);
+
+		$extraSettings = ['goTo' => [['optionId' => 1, 'target' => 'submit'], ['optionId' => 2, 'target' => 7], ['optionId' => 3, 'target' => 6], ['optionId' => 4, 'target' => 5]]];
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')->willReturn(true);
+		$this->formsService->expects($this->once())->method('areJumpsOfForm')->with($extraSettings, [$deleted, $first, $question])->willReturn(true);
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->method('findByForm')->with(1, true)->willReturn([$deleted, $first, $question]);
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn (Question $updatedQuestion): bool => $updatedQuestion->getId() === 7
+				&& $updatedQuestion->getExtraSettings() === ['goTo' => [['optionId' => 1, 'target' => 'submit'], ['optionId' => 4, 'target' => 5]]]));
+
+		$response = $this->apiController->updateQuestion(1, 7, ['extraSettings' => $extraSettings]);
+
+		$this->assertSame(7, $response->getData());
+		$this->assertSame('removed-jumps=(7)', $response->getHeaders()['X-Forms-Adjusted']);
+	}
+
+	public function testDeleteOptionRemovesItsJumps(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setType(Constants::ANSWER_TYPE_MULTIPLEUNIQUE);
+		$question->setExtraSettings(['goTo' => [['optionId' => 3, 'target' => 'submit'], ['optionId' => 4, 'target' => 9]]]);
+
+		$option = new Option();
+		$option->setId(3);
+		$option->setQuestionId(7);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->optionMapper->method('findById')->with(3)->willReturn($option);
+		$this->optionMapper->method('findByQuestion')->with(7)->willReturn([]);
+		$this->optionMapper->expects($this->once())->method('delete')->with($option);
+		$this->formsService->expects($this->once())
+			->method('removeJumpsOfMissingOptions')
+			->with($question)
+			->willReturnCallback(function (Question $question): bool {
+				$question->setExtraSettings(['goTo' => [['optionId' => 4, 'target' => 9]]]);
+				return true;
+			});
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn (Question $updatedQuestion): bool => $updatedQuestion->getExtraSettings() === ['goTo' => [['optionId' => 4, 'target' => 9]]]));
+
+		$response = $this->apiController->deleteOption(1, 7, 3);
+
+		$this->assertSame(3, $response->getData());
+		$this->assertSame('removed-jumps=(7)', $response->getHeaders()['X-Forms-Adjusted']);
+		$this->assertSame('X-Forms-Adjusted', $response->getHeaders()['Access-Control-Expose-Headers']);
+	}
+
+	public function testDeleteOptionWithoutJumpsKeepsTheQuestion(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setType(Constants::ANSWER_TYPE_MULTIPLEUNIQUE);
+		$question->setExtraSettings(['goTo' => [['optionId' => 4, 'target' => 9]]]);
+
+		$option = new Option();
+		$option->setId(3);
+		$option->setQuestionId(7);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->optionMapper->method('findById')->with(3)->willReturn($option);
+		$this->optionMapper->method('findByQuestion')->with(7)->willReturn([]);
+		$this->formsService->expects($this->once())->method('removeJumpsOfMissingOptions')->with($question)->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->expects($this->never())->method('update');
+
+		$response = $this->apiController->deleteOption(1, 7, 3);
+
+		$this->assertArrayNotHasKey('X-Forms-Adjusted', $response->getHeaders());
+	}
+
+	public function testUpdateQuestionRejectsJumpsToQuestionsOfOtherForms(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(1);
+		$question->setType(Constants::ANSWER_TYPE_SHORT);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')->willReturn(true);
+		$this->formsService->method('areJumpsOfForm')->with(['next' => 99], [$question])->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->method('findByForm')->with(1, true)->willReturn([$question]);
+		$this->questionMapper->expects($this->never())->method('update');
+
+		$this->expectException(OCSBadRequestException::class);
+		$this->apiController->updateQuestion(1, 7, ['extraSettings' => ['next' => 99]]);
+	}
+
+	public function testUpdateQuestionRemovesJumpsOfMissingOptions(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(1);
+		$question->setType(Constants::ANSWER_TYPE_MULTIPLEUNIQUE);
+
+		$extraSettings = ['goTo' => [['optionId' => 1, 'target' => 'submit'], ['optionId' => 2, 'target' => 'submit']]];
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')->willReturn(true);
+		$this->formsService->method('areJumpsOfForm')->willReturn(true);
+		$this->formsService->expects($this->once())
+			->method('removeJumpsOfMissingOptions')
+			->willReturnCallback(function (Question $updatedQuestion): bool {
+				$updatedQuestion->setExtraSettings(['goTo' => [['optionId' => 1, 'target' => 'submit']]]);
+				return true;
+			});
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->method('findByForm')->with(1, true)->willReturn([$question]);
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn (Question $updatedQuestion): bool => $updatedQuestion->getExtraSettings() === ['goTo' => [['optionId' => 1, 'target' => 'submit']]]));
+
+		$response = $this->apiController->updateQuestion(1, 7, ['extraSettings' => $extraSettings]);
+
+		$this->assertSame('removed-jumps=(7)', $response->getHeaders()['X-Forms-Adjusted']);
+	}
+
+	public function testReorderQuestionsRemovesJumpsThatWouldGoBack(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$questions = [];
+		foreach ([[6, 1, ['next' => 7]], [7, 2, []], [8, 3, ['next' => 'submit']]] as [$id, $order, $extraSettings]) {
+			$question = new Question();
+			$question->setId($id);
+			$question->setFormId(1);
+			$question->setOrder($order);
+			$question->setExtraSettings($extraSettings);
+			$questions[$id] = $question;
+		}
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findByForm')->with(1)->willReturn(array_values($questions));
+		$this->questionMapper->method('findById')->willReturnCallback(fn (int $id): Question => $questions[$id]);
+
+		$response = $this->apiController->reorderQuestions(1, [7, 6, 8]);
+
+		$this->assertEquals([
+			'7' => ['order' => 1],
+			'6' => ['order' => 2, 'extraSettings' => new \stdClass()],
+			'8' => ['order' => 3],
+		], $response->getData());
+		$this->assertSame('removed-jumps=(6)', $response->getHeaders()['X-Forms-Adjusted']);
+		$this->assertSame('X-Forms-Adjusted', $response->getHeaders()['Access-Control-Expose-Headers']);
+	}
+
+	public static function dataReorderQuestionsReportsQuestionsWithRemovedJumps(): array {
+		return [
+			'100 questions with their ids' => [100, 'removed-jumps=(' . implode(' ', range(1, 100)) . ')'],
+			'more than 100 questions without their ids' => [101, 'removed-jumps'],
+		];
+	}
+
+	/**
+	 * @dataProvider dataReorderQuestionsReportsQuestionsWithRemovedJumps
+	 */
+	public function testReorderQuestionsReportsQuestionsWithRemovedJumps(int $changed, string $header): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$last = $changed + 1;
+		$questions = [];
+		for ($id = 1; $id <= $last; $id++) {
+			$question = new Question();
+			$question->setId($id);
+			$question->setFormId(1);
+			$question->setOrder($id);
+			$question->setExtraSettings($id < $last ? ['next' => $last] : []);
+			$questions[$id] = $question;
+		}
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findByForm')->with(1)->willReturn(array_values($questions));
+		$this->questionMapper->method('findById')->willReturnCallback(fn (int $id): Question => $questions[$id]);
+
+		$response = $this->apiController->reorderQuestions(1, [$last, ...range(1, $changed)]);
+
+		$this->assertSame($header, $response->getHeaders()['X-Forms-Adjusted']);
+		$this->assertCount($changed, array_filter($response->getData(), static fn (array $order): bool => isset($order['extraSettings'])));
+	}
+
+	public function testCloneQuestionAtTheEndRemovesJumpsThatWouldGoBack(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$source = new Question();
+		$source->setId(7);
+		$source->setFormId(1);
+		$source->setOrder(1);
+		$source->setType(Constants::ANSWER_TYPE_SHORT);
+		$source->setExtraSettings(['next' => 9]);
+
+		$target = new Question();
+		$target->setId(9);
+		$target->setFormId(1);
+		$target->setOrder(2);
+		$target->setType(Constants::ANSWER_TYPE_SHORT);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($source);
+		$this->optionMapper->method('findByQuestion')->with(7)->willReturn([]);
+		$this->questionMapper->method('insert')->willReturnCallback(function (Question $question) {
+			$question->setId(10);
+			return $question;
+		});
+		$this->questionMapper->expects($this->once())->method('findByForm')->with(1)->willReturn([$source, $target]);
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn (Question $question): bool => $question->getId() === 10 && $question->getExtraSettings() === []));
+
+		$response = $this->apiController->newQuestion(1, null, null, '', 7);
+
+		$this->assertEquals(new \stdClass(), $response->getData()['extraSettings']);
+		$this->assertSame('removed-jumps=(10)', $response->getHeaders()['X-Forms-Adjusted']);
+	}
+
+	public function testCloneQuestionAtAPositionKeepsJumpsToTheQuestionsAfterIt(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$source = new Question();
+		$source->setId(7);
+		$source->setFormId(1);
+		$source->setOrder(1);
+		$source->setType(Constants::ANSWER_TYPE_SHORT);
+		$source->setExtraSettings(['next' => 9]);
+
+		$target = new Question();
+		$target->setId(9);
+		$target->setFormId(1);
+		$target->setOrder(2);
+		$target->setType(Constants::ANSWER_TYPE_SHORT);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($source);
+		$this->optionMapper->method('findByQuestion')->with(7)->willReturn([]);
+		$this->questionMapper->method('insert')->willReturnCallback(function (Question $question) {
+			$question->setId(10);
+			return $question;
+		});
+		$this->questionMapper->expects($this->once())->method('findByForm')->with(1)->willReturn([$source, $target]);
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn (Question $question): bool => $question->getId() === 9 && $question->getOrder() === 3));
+
+		$response = $this->apiController->newQuestion(1, null, null, '', 7, 2);
+
+		$this->assertSame(2, $response->getData()['order']);
+		$this->assertSame(['next' => 9], $response->getData()['extraSettings']);
+		$this->assertArrayNotHasKey('X-Forms-Adjusted', $response->getHeaders());
+	}
+
+	public static function dataUpdateQuestionSubtype(): array {
+		return [
+			'grid sub type changed' => [Constants::ANSWER_TYPE_GRID, ['questionType' => 'radio'], ['questionType' => 'number'], false],
+			'grid sub type removed' => [Constants::ANSWER_TYPE_GRID, ['questionType' => 'radio'], ['rows' => []], false],
+			'sub type added' => [Constants::ANSWER_TYPE_LINEARSCALE, [], ['questionType' => 'rating'], false],
+			'grid sub type unchanged' => [Constants::ANSWER_TYPE_GRID, ['questionType' => 'radio'], ['questionType' => 'radio', 'rows' => []], true],
+			'no sub type' => [Constants::ANSWER_TYPE_LINEARSCALE, ['optionsHighest' => 5], ['optionsHighest' => 7], true],
+		];
+	}
+
+	/**
+	 * @dataProvider dataUpdateQuestionSubtype
+	 */
+	public function testUpdateQuestionSubtype(string $type, array $storedSettings, array $newSettings, bool $allowed): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(1);
+		$question->setType($type);
+		$question->setExtraSettings($storedSettings);
+
+		$this->formsService
+			->method('getFormIfAllowed')
+			->with(1, Constants::PERMISSION_EDIT)
+			->willReturn($form);
+		$this->formsService
+			->method('isFormArchived')
+			->with($form)
+			->willReturn(false);
+		$this->formsService
+			->method('areExtraSettingsValid')
+			->with($newSettings, $type)
+			->willReturn(true);
+
+		$this->questionMapper->expects($this->once())
+			->method('findById')
+			->with(7)
+			->willReturn($question);
+
+		if (!$allowed) {
+			$this->questionMapper->expects($this->never())->method('update');
+			$this->formMapper->expects($this->never())->method('update');
+			$this->expectException(OCSForbiddenException::class);
+		} else {
+			$this->questionMapper->expects($this->once())
+				->method('update')
+				->with($this->callback(fn (Question $updatedQuestion): bool => $updatedQuestion->getExtraSettings() === $newSettings));
+		}
+
+		$this->assertEquals(new DataResponse(7), $this->apiController->updateQuestion(1, 7, ['extraSettings' => $newSettings]));
+	}
+
+	public function testUpdateQuestionRejectsChangedSubtypeBeforeValidatingIt(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(1);
+		$question->setType(Constants::ANSWER_TYPE_GRID);
+		$question->setExtraSettings(['questionType' => 'radio']);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->expects($this->never())->method('update');
+
+		$this->expectException(OCSForbiddenException::class);
+		$this->apiController->updateQuestion(1, 7, ['extraSettings' => ['questionType' => 'rating']]);
+	}
+
+	public function testUpdateQuestionRejectsInvalidExtraSettingsWithUnchangedSubtype(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(1);
+		$question->setType(Constants::ANSWER_TYPE_GRID);
+		$question->setExtraSettings(['questionType' => 'radio']);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->expects($this->never())->method('update');
+
+		$this->expectException(OCSBadRequestException::class);
+		$this->apiController->updateQuestion(1, 7, ['extraSettings' => ['questionType' => 'radio', 'rows' => 'invalid']]);
 	}
 
 	public function testUpdateQuestionClearsConfirmationEmailQuestionIdWhenQuestionStopsBeingEmail(): void {
@@ -1334,6 +2066,166 @@ class ApiControllerTest extends TestCase {
 		$this->assertNull($form->getConfirmationEmailQuestionId());
 	}
 
+	public function testDeleteQuestionRejectsDeletedQuestion(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willThrowException(new DoesNotExistException('Question not found'));
+		$this->questionMapper->expects($this->never())->method('update');
+		$this->formMapper->expects($this->never())->method('update');
+
+		$this->expectException(OCSNotFoundException::class);
+		$this->apiController->deleteQuestion(1, 7);
+	}
+
+	public function testNewQuestionRejectsUnknownGridCellType(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')
+			->with(['questionType' => 'stars'], Constants::ANSWER_TYPE_GRID)
+			->willReturn(false);
+		$this->questionMapper->expects($this->never())->method('insert');
+
+		$this->expectException(OCSBadRequestException::class);
+		$this->apiController->newQuestion(1, Constants::ANSWER_TYPE_GRID, 'stars');
+	}
+
+	public function testNewQuestionStoresGridCellType(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')
+			->with(['questionType' => Constants::ANSWER_GRID_TYPE_RADIO], Constants::ANSWER_TYPE_GRID)
+			->willReturn(true);
+		$this->questionMapper->method('findByForm')->with(1)->willReturn([]);
+		$this->questionMapper->expects($this->once())
+			->method('insert')
+			->with($this->callback(fn (Question $question): bool => $question->getType() === Constants::ANSWER_TYPE_GRID
+				&& $question->getExtraSettings() === ['questionType' => Constants::ANSWER_GRID_TYPE_RADIO]))
+			->willReturnCallback(function (Question $question): Question {
+				$question->setId(9);
+				return $question;
+			});
+		$this->formsService->method('getQuestion')->with(9)->willReturn(['id' => 9]);
+
+		$response = $this->apiController->newQuestion(1, Constants::ANSWER_TYPE_GRID, Constants::ANSWER_GRID_TYPE_RADIO);
+		$this->assertSame(Http::STATUS_CREATED, $response->getStatus());
+	}
+
+	public static function dataNewQuestionGridWithoutSubtype(): array {
+		return [
+			'omitted' => [null],
+			'empty' => [''],
+			'zero' => ['0'],
+		];
+	}
+
+	/**
+	 * @dataProvider dataNewQuestionGridWithoutSubtype
+	 */
+	public function testNewQuestionRejectsGridWithoutSubtype(?string $subtype): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->expects($this->never())->method('insert');
+
+		$this->expectException(OCSBadRequestException::class);
+		$this->apiController->newQuestion(1, Constants::ANSWER_TYPE_GRID, $subtype);
+	}
+
+	public static function dataNewQuestionInvalidSubtype(): array {
+		return [
+			'linear scale' => [Constants::ANSWER_TYPE_LINEARSCALE],
+		];
+	}
+
+	/**
+	 * @dataProvider dataNewQuestionInvalidSubtype
+	 */
+	public function testNewQuestionRejectsInvalidSubtype(string $type): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->method('areExtraSettingsValid')
+			->with(['questionType' => 'stars'], $type)
+			->willReturn(false);
+		$this->questionMapper->expects($this->never())->method('insert');
+
+		$this->expectException(OCSBadRequestException::class);
+		$this->apiController->newQuestion(1, $type, 'stars');
+	}
+
+	public function testCloneQuestionRejectsDeletedQuestion(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willThrowException(new DoesNotExistException('Question not found'));
+		$this->questionMapper->expects($this->never())->method('insert');
+
+		$this->expectException(OCSNotFoundException::class);
+		$this->apiController->newQuestion(1, null, null, '', 7);
+	}
+
+	public static function dataNewQuestionSubtype(): array {
+		return [
+			'rating' => ['rating', ['questionType' => 'rating']],
+			'promoter score with its fixed range' => ['promoter', ['questionType' => 'promoter', 'optionsLowest' => 0, 'optionsHighest' => 10]],
+		];
+	}
+
+	/**
+	 * @dataProvider dataNewQuestionSubtype
+	 */
+	public function testNewQuestionStoresSubtype(string $subtype, array $expectedSettings): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->formsService->expects($this->once())
+			->method('areExtraSettingsValid')
+			->with($expectedSettings, Constants::ANSWER_TYPE_LINEARSCALE)
+			->willReturn(true);
+		$this->questionMapper->method('findByForm')->with(1)->willReturn([]);
+
+		$stored = null;
+		$this->questionMapper->expects($this->once())
+			->method('insert')
+			->willReturnCallback(function (Question $question) use (&$stored) {
+				$question->setId(5);
+				$stored = $question;
+				return $question;
+			});
+		$this->formsService->method('getQuestion')->with(5)->willReturnCallback(function () use (&$stored) {
+			return $stored->read();
+		});
+
+		$response = $this->apiController->newQuestion(1, Constants::ANSWER_TYPE_LINEARSCALE, $subtype);
+
+		$this->assertSame($expectedSettings, $stored->getExtraSettings());
+		$this->assertSame($expectedSettings, $response->getData()['extraSettings']);
+	}
+
 	public function testCloneFormWithConfirmationEmailQuestionId(): void {
 		$this->configService->method('canCreateForms')->willReturn(true);
 
@@ -1375,6 +2267,88 @@ class ApiControllerTest extends TestCase {
 		$this->assertEquals(11, $clonedForm->getConfirmationEmailQuestionId());
 	}
 
+	public function testCloneFormMapsJumps(): void {
+		$this->configService->method('canCreateForms')->willReturn(true);
+
+		$oldForm = Form::fromParams(['id' => 7, 'title' => 'Old Form', 'ownerId' => 'currentUser']);
+		$this->formsService->method('getFormIfAllowed')->with(7)->willReturn($oldForm);
+		$this->formsService->method('generateFormHash')->willReturn('new hash');
+
+		$trigger = new Question();
+		$trigger->setId(10);
+		$trigger->setFormId(7);
+		$trigger->setOrder(1);
+		$trigger->setType(Constants::ANSWER_TYPE_MULTIPLEUNIQUE);
+		$trigger->setExtraSettings(['goTo' => [['optionId' => 100, 'target' => 20]]]);
+		$target = new Question();
+		$target->setId(20);
+		$target->setFormId(7);
+		$target->setOrder(2);
+		$target->setType(Constants::ANSWER_TYPE_SHORT);
+		$this->questionMapper->method('findByForm')->with(7)->willReturn([$trigger, $target]);
+
+		$option = Option::fromParams(['id' => 100, 'questionId' => 10, 'text' => 'Yes']);
+		$this->optionMapper->method('findByQuestion')->willReturnCallback(fn (int $questionId) => $questionId === 10 ? [$option] : []);
+
+		$this->formMapper->method('insert')->willReturnCallback(function (Form $form) {
+			$form->setId(14);
+			return $form;
+		});
+		$newIds = [10 => 11, 20 => 21];
+		$this->questionMapper->method('insert')->willReturnCallback(function (Question $question) use (&$newIds) {
+			$question->setId(array_shift($newIds));
+			return $question;
+		});
+		$this->optionMapper->method('insert')->willReturnCallback(function (Option $option) {
+			$option->setId(101);
+			return $option;
+		});
+
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn (Question $question) => $question->getId() === 11
+				&& $question->getExtraSettings() === ['goTo' => [['optionId' => 101, 'target' => 21]]]));
+
+		$this->apiController->newForm(7);
+	}
+
+	public function testCloneQuestionMapsOptionIdsOfJumps(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('currentUser');
+
+		$question = new Question();
+		$question->setId(7);
+		$question->setFormId(1);
+		$question->setOrder(1);
+		$question->setType(Constants::ANSWER_TYPE_MULTIPLEUNIQUE);
+		$question->setExtraSettings(['goTo' => [['optionId' => 70, 'target' => 9]]]);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_EDIT)->willReturn($form);
+		$this->formsService->method('isFormArchived')->with($form)->willReturn(false);
+		$this->questionMapper->method('findById')->with(7)->willReturn($question);
+		$this->questionMapper->method('findByForm')->with(1)->willReturn([$question]);
+		$this->optionMapper->method('findByQuestion')->with(7)->willReturn([Option::fromParams(['id' => 70, 'questionId' => 7, 'text' => 'Yes'])]);
+		$this->questionMapper->method('insert')->willReturnCallback(function (Question $question) {
+			$question->setId(8);
+			return $question;
+		});
+		$this->optionMapper->method('insert')->willReturnCallback(function (Option $option) {
+			$option->setId(80);
+			return $option;
+		});
+
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn (Question $question) => $question->getId() === 8
+				&& $question->getExtraSettings() === ['goTo' => [['optionId' => 80, 'target' => 9]]]));
+
+		$response = $this->apiController->newQuestion(1, null, null, '', 7);
+
+		$this->assertSame(['goTo' => [['optionId' => 80, 'target' => 9]]], $response->getData()['extraSettings']);
+		$this->assertArrayNotHasKey('X-Forms-Adjusted', $response->getHeaders());
+	}
+
 	public function testTransferOwnerNotOwner() {
 		$form = new Form();
 		$form->setId(1);
@@ -1386,6 +2360,7 @@ class ApiControllerTest extends TestCase {
 			->with(1, Constants::PERMISSION_EDIT)
 			->willReturn($form);
 
+		$this->expectNoAuditLog();
 		$this->expectException(OCSForbiddenException::class);
 		$this->apiController->updateForm(1, ['ownerId' => 'newOwner']);
 	}
@@ -1411,6 +2386,7 @@ class ApiControllerTest extends TestCase {
 			->with('newOwner')
 			->willReturn(null);
 
+		$this->expectNoAuditLog();
 		$this->expectException(OCSBadRequestException::class);
 		$this->apiController->updateForm(1, ['ownerId' => 'newOwner']);
 	}
@@ -1439,6 +2415,283 @@ class ApiControllerTest extends TestCase {
 
 		$this->assertEquals(new DataResponse('newOwner'), $this->apiController->updateForm(1, ['ownerId' => 'newOwner']));
 		$this->assertEquals('newOwner', $form->getOwnerId());
+		$this->assertAuditLogged([
+			[Operation::FormOwnerTransferred, 'Ownership of form %s was transferred from "%s" to "%s"', ['formId' => 1, 'oldOwnerId' => 'currentUser', 'newOwnerId' => 'newOwner']],
+		]);
+	}
+
+	public function testDeleteForm(): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('formOwner');
+
+		$this->formsService->expects($this->once())
+			->method('getFormIfAllowed')
+			->with(1)
+			->willReturn($form);
+		$this->formMapper->expects($this->once())
+			->method('deleteForm')
+			->with($form);
+
+		$this->assertEquals(new DataResponse(1), $this->apiController->deleteForm(1));
+		$this->assertAuditLogged([
+			[Operation::FormDeleted, 'Form %s of "%s" was deleted', ['formId' => 1, 'ownerId' => 'formOwner']],
+		]);
+	}
+
+	public function testDeleteFormNotAllowed(): void {
+		$this->formsService->expects($this->once())
+			->method('getFormIfAllowed')
+			->with(1)
+			->willThrowException(new NoSuchFormException('This form is not owned by the current user', Http::STATUS_FORBIDDEN));
+		$this->formMapper->expects($this->never())
+			->method('deleteForm');
+		$this->expectNoAuditLog();
+
+		$this->expectException(NoSuchFormException::class);
+		$this->apiController->deleteForm(1);
+	}
+
+	private function createUpdatableForm(): Form {
+		$form = new Form();
+		$form->setId(1);
+		$form->setHash('hash');
+		$form->setOwnerId('currentUser');
+		$form->setState(Constants::FORM_STATE_ACTIVE);
+		$form->setAccess(['permitAllUsers' => false, 'showToAllUsers' => false]);
+		$form->setIsAnonymous(false);
+		$form->setSubmitMultiple(false);
+		$form->setAllowEditSubmissions(false);
+		$form->setExpires(0);
+		$form->setOpens(0);
+
+		$this->formsService
+			->method('getFormIfAllowed')
+			->with(1, Constants::PERMISSION_EDIT)
+			->willReturn($form);
+
+		return $form;
+	}
+
+	public function testUpdateFormLogsAccessChange(): void {
+		$this->createUpdatableForm();
+		$this->configService->method('getAllowPermitAll')->willReturn(true);
+
+		$this->apiController->updateForm(1, ['access' => ['permitAllUsers' => true, 'showToAllUsers' => false]]);
+
+		$this->assertAuditLogged([
+			[Operation::FormAccessUpdated, 'Access to form %s was changed', ['formId' => 1, 'permitAllUsers' => true, 'showToAllUsers' => false]],
+		]);
+	}
+
+	public function testUpdateFormDoesNotLogUnchangedAccess(): void {
+		$this->createUpdatableForm();
+
+		$this->apiController->updateForm(1, ['access' => ['permitAllUsers' => false, 'showToAllUsers' => false]]);
+
+		$this->assertAuditLogged([]);
+	}
+
+	public function testUpdateFormNotAllowedAccessChangeIsNotLogged(): void {
+		$this->createUpdatableForm();
+		$this->configService->method('getAllowShowToAll')->willReturn(false);
+		$this->formMapper->expects($this->never())->method('update');
+		$this->expectNoAuditLog();
+
+		$this->expectException(OCSForbiddenException::class);
+		$this->apiController->updateForm(1, ['access' => ['permitAllUsers' => true, 'showToAllUsers' => true]]);
+	}
+
+	public function testUpdateFormLogsStateChange(): void {
+		$this->createUpdatableForm();
+		$this->formsService->method('isFormArchived')->willReturn(false);
+
+		$this->apiController->updateForm(1, ['state' => Constants::FORM_STATE_ARCHIVED]);
+
+		$this->assertAuditLogged([
+			[Operation::FormStateChanged, 'State of form %s was changed to %s', ['formId' => 1, 'state' => 'archived', 'previousState' => 'active']],
+		]);
+	}
+
+	public function testUpdateFormLogsOnlyNamesOfChangedResponseSettings(): void {
+		$this->createUpdatableForm();
+
+		$this->apiController->updateForm(1, [
+			'title' => 'New title',
+			'isAnonymous' => true,
+			'expires' => 0,
+			'maxSubmissions' => 5,
+		]);
+
+		$this->assertAuditLogged([
+			[Operation::FormSettingsUpdated, 'Response settings of form %s were changed', ['formId' => 1, 'changedKeys' => ['isAnonymous', 'maxSubmissions']]],
+		]);
+	}
+
+	public static function dataUpdateFormRejectsInvalidOpeningDate(): array {
+		return [
+			'negative' => [0, 0, ['opens' => -1]],
+			'not a number' => [0, 0, ['opens' => 'tomorrow']],
+			'null' => [0, 0, ['opens' => null]],
+			'negative expiration' => [0, 0, ['expires' => -5]],
+			'expiration not a number' => [0, 0, ['expires' => 'tomorrow']],
+			'after expiration' => [0, 1700000000, ['opens' => 1700003600]],
+			'equal to expiration' => [0, 0, ['opens' => 1700000000, 'expires' => 1700000000]],
+			'expiration before opening' => [1700003600, 0, ['expires' => 1700000000]],
+		];
+	}
+
+	/**
+	 * @dataProvider dataUpdateFormRejectsInvalidOpeningDate
+	 */
+	public function testUpdateFormRejectsInvalidOpeningDate(int $opens, int $expires, array $keyValuePairs): void {
+		$form = $this->createUpdatableForm();
+		$form->setOpens($opens);
+		$form->setExpires($expires);
+
+		$this->formMapper->expects($this->never())->method('update');
+		$this->expectNoAuditLog();
+
+		$this->expectException(OCSBadRequestException::class);
+		$this->apiController->updateForm(1, $keyValuePairs);
+	}
+
+	public static function dataUpdateFormAcceptsValidOpeningDate(): array {
+		return [
+			'without expiration' => [0, 0, ['opens' => 1700000000], 1700000000, 0],
+			'before expiration' => [0, 1700003600, ['opens' => 1700000000], 1700000000, 1700003600],
+			'both at once' => [0, 0, ['opens' => 1700000000, 'expires' => 1700003600], 1700000000, 1700003600],
+			'removing expiration' => [1700003600, 1700007200, ['expires' => 0], 1700003600, 0],
+			'removing opening date' => [1700003600, 1700007200, ['opens' => 0], 0, 1700007200],
+			'numeric strings' => [0, 0, ['opens' => '1700000000', 'expires' => '1700003600'], 1700000000, 1700003600],
+		];
+	}
+
+	/**
+	 * @dataProvider dataUpdateFormAcceptsValidOpeningDate
+	 */
+	public function testUpdateFormAcceptsValidOpeningDate(int $opens, int $expires, array $keyValuePairs, int $expectedOpens, int $expectedExpires): void {
+		$form = $this->createUpdatableForm();
+		$form->setOpens($opens);
+		$form->setExpires($expires);
+
+		$this->formMapper->expects($this->once())
+			->method('update')
+			->with($form);
+
+		$this->assertEquals(new DataResponse(1), $this->apiController->updateForm(1, $keyValuePairs));
+		$this->assertSame($expectedOpens, $form->getOpens());
+		$this->assertSame($expectedExpires, $form->getExpires());
+	}
+
+	public function testUpdateFormLogsOpeningDateChange(): void {
+		$this->createUpdatableForm();
+
+		$this->apiController->updateForm(1, ['opens' => 1700000000]);
+
+		$this->assertAuditLogged([
+			[Operation::FormSettingsUpdated, 'Response settings of form %s were changed', ['formId' => 1, 'changedKeys' => ['opens']]],
+		]);
+	}
+
+	public static function dataGetQuestionsBeforeOpening(): array {
+		return [
+			'questions' => ['getQuestions', [1]],
+			'single question' => ['getQuestion', [1, 2]],
+		];
+	}
+
+	/**
+	 * @dataProvider dataGetQuestionsBeforeOpening
+	 */
+	public function testGetQuestionsBeforeOpening(string $method, array $arguments): void {
+		$form = new Form();
+		$form->setId(1);
+		$this->formMapper->method('findById')
+			->with(1)
+			->willReturn($form);
+		$this->formsService->method('hasUserAccess')
+			->with($form)
+			->willReturn(true);
+		$this->formsService->method('canSeeQuestions')
+			->with($form)
+			->willReturn(false);
+		$this->formsService->expects($this->never())->method('getQuestions');
+		$this->formsService->expects($this->never())->method('getQuestion');
+
+		$this->expectException(OCSForbiddenException::class);
+		$this->expectExceptionMessage('This form is not yet open');
+		$this->apiController->$method(...$arguments);
+	}
+
+	public function testGetQuestionsAfterOpening(): void {
+		$form = new Form();
+		$form->setId(1);
+		$this->formMapper->method('findById')
+			->with(1)
+			->willReturn($form);
+		$this->formsService->method('hasUserAccess')
+			->with($form)
+			->willReturn(true);
+		$this->formsService->method('canSeeQuestions')
+			->with($form)
+			->willReturn(true);
+		$this->formsService->expects($this->once())
+			->method('getQuestions')
+			->with(1)
+			->willReturn([['id' => 2, 'extraSettings' => ['a' => 'b']]]);
+
+		$this->assertEquals(
+			new DataResponse([['id' => 2, 'extraSettings' => ['a' => 'b']]]),
+			$this->apiController->getQuestions(1),
+		);
+	}
+
+	public function testGetDeletedQuestion(): void {
+		$form = new Form();
+		$form->setId(1);
+		$this->formMapper->method('findById')
+			->with(1)
+			->willReturn($form);
+		$this->formsService->method('hasUserAccess')
+			->with($form)
+			->willReturn(true);
+		$this->formsService->method('canSeeQuestions')
+			->with($form)
+			->willReturn(true);
+		$this->formsService->method('getQuestion')
+			->with(2)
+			->willReturn(null);
+
+		$this->expectException(OCSNotFoundException::class);
+		$this->apiController->getQuestion(1, 2);
+	}
+
+	public function testUpdateFormLogsLinkedResultsFile(): void {
+		$form = $this->createUpdatableForm();
+		$file = $this->createMock(File::class);
+		$file->method('getId')->willReturn(42);
+		$this->submissionService->expects($this->once())
+			->method('writeFileToCloud')
+			->with($form, '/Results', 'csv')
+			->willReturn($file);
+
+		$this->apiController->updateForm(1, ['path' => '/Results', 'fileFormat' => 'csv']);
+
+		$this->assertAuditLogged([
+			[Operation::ResultsFileLinked, 'Results of form %s were linked to file %s', ['formId' => 1, 'fileId' => 42, 'fileFormat' => 'csv']],
+		]);
+	}
+
+	public function testUpdateFormDoesNotLogUnlinkedResultsFile(): void {
+		$form = $this->createUpdatableForm();
+		$form->setFileId(42);
+		$form->setFileFormat('csv');
+
+		$this->apiController->updateForm(1, ['fileId' => null, 'fileFormat' => null]);
+
+		$this->assertNull($form->getFileId());
+		$this->assertAuditLogged([]);
 	}
 
 	public function testGetSubmission_invalidForm() {
@@ -1514,12 +2767,10 @@ class ApiControllerTest extends TestCase {
 			->with(42)
 			->willReturn($submissionDataFromService); // Service returns an array
 
-		$user = $this->createMock(IUser::class);
-		$user->method('getDisplayName')->willReturn('jdoe');
 		$this->userManager->expects($this->once())
-			->method('get')
+			->method('getDisplayName')
 			->with('jdoe')
-			->willReturn($user);
+			->willReturn('jdoe');
 
 		$expectedSubmissionInResponse = $submissionDataFromService;
 		$expectedSubmissionInResponse['userDisplayName'] = 'jdoe';
@@ -1621,7 +2872,7 @@ class ApiControllerTest extends TestCase {
 			->willReturn($submissionDataFromService); // Service returns an array
 
 		$this->userManager->expects($this->once())
-			->method('get')
+			->method('getDisplayName')
 			->with('nonExistentUser')
 			->willReturn(null);
 
@@ -1640,6 +2891,7 @@ class ApiControllerTest extends TestCase {
 		$form->setId($formId);
 		$form->setOwnerId('formOwner');
 		$form->setAllowEditSubmissions(true);
+		$form->setFileId(100);
 
 		$submission = new Submission();
 		$submission->setId($submissionId);
@@ -1658,13 +2910,19 @@ class ApiControllerTest extends TestCase {
 			->willReturn(true);
 
 		$this->formsService->expects($this->once())
+			->method('getPermissions')
+			->with($form)
+			->willReturn([]);
+
+		$this->formsService->expects($this->once())
 			->method('getQuestions')
 			->with($formId)
 			->willReturn([['id' => 'q1', 'type' => Constants::ANSWER_TYPE_SHORT, 'options' => []]]);
 
 		$this->submissionService->expects($this->once())
 			->method('validateSubmission')
-			->with($this->anything(), $answers, 'formOwner'); // Removed ->willReturn(true)
+			->with($this->anything(), $answers, 'formOwner')
+			->willReturnArgument(1); // Removed ->willReturn(true)
 
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
@@ -1686,8 +2944,55 @@ class ApiControllerTest extends TestCase {
 			->method('notifyNewSubmission')
 			->with($form, $submission);
 
+		$this->jobList->expects($this->once())
+			->method('add')
+			->with(SyncSubmissionsWithLinkedFileJob::class, ['form_id' => $formId]);
+
 		$response = $this->apiController->updateSubmission($formId, $submissionId, $answers);
 		$this->assertEquals(new DataResponse($submissionId), $response);
+		$this->assertAuditLogged([
+			[Operation::SubmissionUpdated, 'Submission %s of form %s by "%s" was updated', ['submissionId' => 42, 'formId' => 1, 'submissionUserId' => 'currentUser']],
+		]);
+	}
+
+	public function testUpdateSubmission_removesAnswersToSkippedQuestions() {
+		$form = new Form();
+		$form->setId(1);
+		$form->setOwnerId('formOwner');
+		$form->setAllowEditSubmissions(true);
+
+		$submission = new Submission();
+		$submission->setId(42);
+		$submission->setFormId(1);
+		$submission->setUserId('currentUser');
+
+		$this->formsService->method('loadFormForSubmission')->willReturn($form);
+		$this->formsService->method('canDeleteResults')->willReturn(true);
+		$this->formsService->method('getPermissions')->willReturn([]);
+		$this->formsService->method('getQuestions')->willReturn([
+			['id' => 1, 'type' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE, 'text' => 'q1', 'options' => [['id' => 10, 'text' => 'Done']], 'extraSettings' => ['goTo' => [['optionId' => 10, 'target' => 3]]]],
+			['id' => 2, 'type' => Constants::ANSWER_TYPE_SHORT, 'text' => 'q2', 'options' => [], 'extraSettings' => []],
+			['id' => 3, 'type' => Constants::ANSWER_TYPE_SHORT, 'text' => 'q3', 'options' => [], 'extraSettings' => []],
+		]);
+		$this->submissionService->expects($this->once())
+			->method('validateSubmission')
+			->with($this->anything(), ['1' => ['10'], '2' => ['skipped'], '3' => ['text']], 'formOwner', 1)
+			->willReturn(['1' => ['10'], '3' => ['text']]);
+		$this->submissionMapper->method('findById')->willReturn($submission);
+
+		$this->answerMapper->expects($this->once())
+			->method('deleteBySubmission')
+			->with(42);
+		$inserted = [];
+		$this->answerMapper->expects($this->exactly(2))
+			->method('insert')
+			->willReturnCallback(function ($answer) use (&$inserted) {
+				$inserted[] = $answer->getQuestionId();
+				return $answer;
+			});
+
+		$this->apiController->updateSubmission(1, 42, ['1' => ['10'], '2' => ['skipped'], '3' => ['text']]);
+		$this->assertSame([1, 3], $inserted);
 	}
 
 	public function testUpdateSubmission_noPermission() {
@@ -1746,6 +3051,7 @@ class ApiControllerTest extends TestCase {
 			->method('validateSubmission')
 			->willThrowException(new \InvalidArgumentException('Invalid answers'));
 
+		$this->expectNoAuditLog();
 		$this->expectException(OCSBadRequestException::class);
 		$this->expectExceptionMessage('Invalid answers');
 		$this->apiController->updateSubmission($formId, $submissionId, $answers);
@@ -1779,7 +3085,8 @@ class ApiControllerTest extends TestCase {
 
 		$this->submissionService->expects($this->once())
 			->method('validateSubmission')
-			->with($this->anything(), $answers, 'formOwner');
+			->with($this->anything(), $answers, 'formOwner')
+			->willReturnArgument(1);
 
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
@@ -1824,7 +3131,8 @@ class ApiControllerTest extends TestCase {
 
 		$this->submissionService->expects($this->once())
 			->method('validateSubmission')
-			->with($this->anything(), $answers, 'formOwner');
+			->with($this->anything(), $answers, 'formOwner')
+			->willReturnArgument(1);
 
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
@@ -1864,13 +3172,19 @@ class ApiControllerTest extends TestCase {
 			->willReturn(true);
 
 		$this->formsService->expects($this->once())
+			->method('getPermissions')
+			->with($form)
+			->willReturn([Constants::PERMISSION_RESULTS_DELETE]);
+
+		$this->formsService->expects($this->once())
 			->method('getQuestions')
 			->with($formId)
 			->willReturn([['id' => 'q1', 'type' => Constants::ANSWER_TYPE_SHORT, 'options' => []]]);
 
 		$this->submissionService->expects($this->once())
 			->method('validateSubmission')
-			->with($this->anything(), $answers, 'formOwner');
+			->with($this->anything(), $answers, 'formOwner')
+			->willReturnArgument(1);
 
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
@@ -2031,13 +3345,19 @@ class ApiControllerTest extends TestCase {
 			->willReturn(true);
 
 		$this->formsService->expects($this->once())
+			->method('getPermissions')
+			->with($form)
+			->willReturn([]);
+
+		$this->formsService->expects($this->once())
 			->method('getQuestions')
 			->with($formId)
 			->willReturn([['id' => 'q1', 'type' => Constants::ANSWER_TYPE_SHORT, 'options' => []]]);
 
 		$this->submissionService->expects($this->once())
 			->method('validateSubmission')
-			->with($this->anything(), $answers, 'otherUser');
+			->with($this->anything(), $answers, 'otherUser')
+			->willReturnArgument(1);
 
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
@@ -2058,6 +3378,10 @@ class ApiControllerTest extends TestCase {
 		$this->formsService->expects($this->once())
 			->method('notifyNewSubmission')
 			->with($form, $submission);
+
+		// Form is not linked to a file, so no sync job should be queued
+		$this->jobList->expects($this->never())
+			->method('add');
 
 		// Should succeed - user is owner and allowEditSubmissions=true
 		$response = $this->apiController->updateSubmission($formId, $submissionId, $answers);
@@ -2089,6 +3413,61 @@ class ApiControllerTest extends TestCase {
 
 		$this->expectException(OCSForbiddenException::class);
 		$this->expectExceptionMessage('You\'re not allowed to edit this submission');
+		$this->apiController->updateSubmission($formId, $submissionId, $answers);
+	}
+
+	public function testUpdateSubmission_otherUsersSubmissionDeniedWhenAllowEditSubmissions() {
+		$formId = 1;
+		$submissionId = 42;
+		$answers = ['q1' => ['answer1']];
+
+		$form = new Form();
+		$form->setId($formId);
+		$form->setOwnerId('formOwner');
+		$form->setAllowEditSubmissions(true);
+
+		$submission = new Submission();
+		$submission->setId($submissionId);
+		$submission->setFormId($formId);
+		$submission->setUserId('anotherUser');
+
+		$this->formsService->expects($this->once())
+			->method('loadFormForSubmission')
+			->with(1)
+			->willReturn($form);
+
+		$this->formsService->expects($this->once())
+			->method('canDeleteResults')
+			->with($form)
+			->willReturn(true);
+
+		$this->formsService->expects($this->once())
+			->method('getPermissions')
+			->with($form)
+			->willReturn([Constants::PERMISSION_SUBMIT]);
+
+		$this->formsService->expects($this->once())
+			->method('getQuestions')
+			->with($formId)
+			->willReturn([['id' => 'q1', 'type' => Constants::ANSWER_TYPE_SHORT, 'options' => []]]);
+
+		$this->submissionService->expects($this->once())
+			->method('validateSubmission')
+			->willReturnArgument(1);
+
+		$this->submissionMapper->expects($this->once())
+			->method('findById')
+			->with($submissionId)
+			->willReturn($submission);
+
+		$this->submissionMapper->expects($this->never())
+			->method('update');
+
+		$this->answerMapper->expects($this->never())
+			->method('deleteBySubmission');
+
+		$this->expectException(OCSForbiddenException::class);
+		$this->expectExceptionMessage('You can only update your own submission!');
 		$this->apiController->updateSubmission($formId, $submissionId, $answers);
 	}
 
@@ -2201,13 +3580,19 @@ class ApiControllerTest extends TestCase {
 			->willReturn(true);
 
 		$this->formsService->expects($this->once())
+			->method('getPermissions')
+			->with($form)
+			->willReturn([Constants::PERMISSION_RESULTS_DELETE]);
+
+		$this->formsService->expects($this->once())
 			->method('getQuestions')
 			->with($formId)
 			->willReturn([['id' => 'q1', 'type' => Constants::ANSWER_TYPE_SHORT, 'options' => []]]);
 
 		$this->submissionService->expects($this->once())
 			->method('validateSubmission')
-			->with($this->anything(), $answers, 'currentUser');
+			->with($this->anything(), $answers, 'currentUser')
+			->willReturnArgument(1);
 
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
@@ -2262,13 +3647,19 @@ class ApiControllerTest extends TestCase {
 			->willReturn(true);
 
 		$this->formsService->expects($this->once())
+			->method('getPermissions')
+			->with($form)
+			->willReturn([Constants::PERMISSION_RESULTS_DELETE]);
+
+		$this->formsService->expects($this->once())
 			->method('getQuestions')
 			->with($formId)
 			->willReturn([['id' => 'q1', 'type' => Constants::ANSWER_TYPE_SHORT, 'options' => []]]);
 
 		$this->submissionService->expects($this->once())
 			->method('validateSubmission')
-			->with($this->anything(), $answers, 'formOwner');
+			->with($this->anything(), $answers, 'formOwner')
+			->willReturnArgument(1);
 
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
@@ -2293,5 +3684,325 @@ class ApiControllerTest extends TestCase {
 		// Should succeed - user has RESULTS_DELETE via share
 		$response = $this->apiController->updateSubmission($formId, $submissionId, $answers);
 		$this->assertEquals(new DataResponse($submissionId), $response);
+	}
+
+	public static function dataImportForm_exceptions() {
+		return [
+			'disabled' => [
+				'canCreate' => false,
+				'exception' => OCSForbiddenException::class,
+			],
+		];
+	}
+
+	/**
+	 * @dataProvider dataImportForm_exceptions
+	 */
+	public function testImportForm_exceptions(bool $canCreate, string $exception) {
+		$this->configService->expects($this->once())
+			->method('canCreateForms')
+			->willReturn($canCreate);
+		$this->expectException($exception);
+		$this->apiController->newForm(null, true, []);
+	}
+
+	public static function dataImportForm_invalidData() {
+		return [
+			'missing questions' => [['title' => 'Form']],
+			'unknown form property' => [['title' => 'Form', 'ownerId' => 'someone', 'questions' => []]],
+			'question not an object' => [['questions' => ['not a question']]],
+			'question without id' => [['questions' => [['type' => 'short']]]],
+			'question with non-integer id' => [['questions' => [['id' => 'abc', 'type' => 'short']]]],
+			'unknown question property' => [['questions' => [['id' => 1, 'type' => 'short', 'formId' => 5]]]],
+			'invalid question type' => [['questions' => [['id' => 1, 'type' => 'invalid']]]],
+			'datetime question' => [['questions' => [['id' => 1, 'type' => 'datetime']]]],
+			'unknown option property in later question' => [['questions' => [
+				['id' => 1, 'type' => 'short'],
+				['id' => 2, 'type' => 'multiple', 'options' => [['text' => 'A', 'questionId' => 5]]],
+			]]],
+		];
+	}
+
+	/**
+	 * @dataProvider dataImportForm_invalidData
+	 */
+	public function testImportForm_invalidDataInsertsNothing(array $formData) {
+		$this->configService->expects($this->once())
+			->method('canCreateForms')
+			->willReturn(true);
+		$this->formMapper->expects($this->never())->method('insert');
+		$this->questionMapper->expects($this->never())->method('insert');
+		$this->optionMapper->expects($this->never())->method('insert');
+
+		$this->expectException(OCSBadRequestException::class);
+		$this->apiController->newForm(null, true, $formData);
+	}
+
+	public function testImportForm() {
+		$this->configService->expects($this->once())
+			->method('canCreateForms')
+			->willReturn(true);
+		$this->formsService->expects($this->once())
+			->method('generateFormHash')
+			->willReturn('importHash');
+
+		$formData = [
+			'title' => 'Imported Form',
+			'description' => 'Imported description',
+			'questions' => [],
+		];
+
+		$expected = [
+			'title' => 'Imported Form',
+			'description' => 'Imported description',
+			'hash' => 'importHash',
+			'ownerId' => 'currentUser',
+			'access' => [
+				'permitAllUsers' => false,
+				'showToAllUsers' => false,
+			],
+			'submitMultiple' => false,
+			'allowEditSubmissions' => false,
+			'showExpiration' => false,
+			'expires' => 0,
+			'opens' => 0,
+			'isAnonymous' => false,
+			'submissionMessage' => null,
+			'fileId' => null,
+			'fileFormat' => null,
+			'lockedBy' => null,
+			'lockedUntil' => null,
+			'confirmationEmailEnabled' => false,
+			'confirmationEmailSubject' => null,
+			'confirmationEmailBody' => null,
+			'confirmationEmailQuestionId' => null,
+			'allowComments' => false,
+			'maxSubmissions' => null,
+			'lastUpdated' => 0,
+			'id' => null,
+			'state' => null
+		];
+
+		$this->formMapper->expects($this->once())
+			->method('insert')
+			->with(self::callback(self::createFormValidator($expected)))
+			->willReturnCallback(function ($form) {
+				$form->setId(42);
+				return $form;
+			});
+
+		$this->formsService->expects($this->once())
+			->method('getForm')
+			->willReturn([]);
+
+		$this->assertEquals(new DataResponse([], Http::STATUS_CREATED), $this->apiController->newForm(null, true, $formData));
+	}
+
+	public function testImportFormWithQuestions() {
+		$this->configService->expects($this->once())
+			->method('canCreateForms')
+			->willReturn(true);
+		$this->formsService->expects($this->once())
+			->method('generateFormHash')
+			->willReturn('importHash');
+
+		$formData = [
+			'title' => 'Imported Form',
+			'questions' => [
+				[
+					'id' => 99,
+					'order' => 1,
+					'type' => 'short',
+					'text' => 'Question 1',
+					'options' => [
+						['text' => 'Option 1', 'order' => 1],
+					],
+				],
+			],
+		];
+
+		$this->formMapper->expects($this->once())
+			->method('insert')
+			->willReturnCallback(function ($form) {
+				$form->setId(42);
+				return $form;
+			});
+
+		$this->questionMapper->expects($this->once())
+			->method('insert')
+			->with(self::callback(function ($question) {
+				self::assertInstanceOf(Question::class, $question);
+				self::assertEquals(42, $question->getFormId());
+				self::assertEquals('Question 1', $question->getText());
+				$question->setId(100);
+				return true;
+			}));
+
+		$this->optionMapper->expects($this->once())
+			->method('insert')
+			->with(self::callback(function ($option) {
+				self::assertInstanceOf(Option::class, $option);
+				self::assertEquals(100, $option->getQuestionId());
+				self::assertEquals('Option 1', $option->getText());
+				return true;
+			}));
+
+		$this->formMapper->expects($this->once())
+			->method('update');
+
+		$this->formsService->expects($this->once())
+			->method('getForm')
+			->willReturn([]);
+
+		$this->assertEquals(new DataResponse([], Http::STATUS_CREATED), $this->apiController->newForm(null, true, $formData));
+	}
+
+	public function testImportFormWithConfirmationEmailQuestionId() {
+		$this->configService->method('canCreateForms')->willReturn(true);
+		$this->formsService->method('generateFormHash')->willReturn('new hash');
+
+		$formData = [
+			'title' => 'Imported Form',
+			'confirmationEmailQuestionId' => 50,
+			'questions' => [
+				[
+					'id' => 50,
+					'order' => 1,
+					'type' => 'short',
+					'text' => 'Email question',
+					'options' => [],
+				],
+			],
+		];
+
+		$this->formMapper->expects($this->once())
+			->method('insert')
+			->willReturnCallback(function ($form) {
+				$form->setId(42);
+				return $form;
+			});
+
+		$this->questionMapper->expects($this->once())
+			->method('insert')
+			->willReturnCallback(function ($question) {
+				$question->setId(100);
+				return $question;
+			});
+
+		$this->optionMapper->expects($this->never())
+			->method('insert');
+
+		$this->formMapper->expects($this->once())
+			->method('update')
+			->with(self::callback(fn ($form) => $form->getId() === 42 && $form->getConfirmationEmailQuestionId() === 100));
+
+		$this->formsService->method('getForm')->willReturn([]);
+
+		$this->apiController->newForm(null, true, $formData);
+	}
+
+	public static function dataExportForm(): array {
+		return [
+			'with title' => ['title' => 'My form', 'expectedFileName' => 'My form.json'],
+			'without title' => ['title' => '', 'expectedFileName' => 'New form.json'],
+		];
+	}
+
+	/**
+	 * @dataProvider dataExportForm
+	 */
+	public function testExportForm(string $title, string $expectedFileName): void {
+		$form = new Form();
+		$form->setId(1);
+		$form->setTitle($title);
+
+		$this->formsService->method('getFormIfAllowed')->with(1, Constants::PERMISSION_SUBMIT)->willReturn($form);
+		$this->formsService->method('getPublicForm')->with($form)->willReturn([
+			'id' => 1,
+			'hash' => 'hash',
+			'title' => $title,
+			'questions' => [[
+				'id' => 7,
+				'formId' => 1,
+				'type' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'accept' => [],
+				'options' => [['id' => 70, 'questionId' => 7, 'text' => 'Yes', 'order' => 1]],
+			]],
+		]);
+		$this->appManager->method('getAppVersion')->with('forms')->willReturn('6.0.0');
+		$this->filePathHelper->expects($this->once())
+			->method('normalizeFileName')
+			->with($expectedFileName)
+			->willReturnArgument(0);
+
+		$response = $this->apiController->getForm(1, true);
+
+		$this->assertInstanceOf(DataDownloadResponse::class, $response);
+		$this->assertSame([
+			'form' => [
+				'title' => $title,
+				'questions' => [[
+					'id' => 7,
+					'type' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+					'options' => [['id' => 70, 'text' => 'Yes', 'order' => 1]],
+				]],
+			],
+			'appVersion' => '6.0.0',
+		], json_decode($response->render(), true));
+	}
+
+	public function testImportFormMapsJumps(): void {
+		$this->configService->method('canCreateForms')->willReturn(true);
+		$this->formsService->method('generateFormHash')->willReturn('importHash');
+		$this->formsService->method('getForm')->willReturn([]);
+
+		$formData = [
+			'title' => 'Imported Form',
+			'questions' => [
+				[
+					'id' => 1,
+					'order' => 1,
+					'type' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+					'text' => 'Trigger',
+					'extraSettings' => ['goTo' => [['optionId' => 100, 'target' => 3]]],
+					'options' => [['id' => 100, 'text' => 'Yes', 'order' => 1]],
+				],
+				['id' => 2, 'order' => 2, 'type' => Constants::ANSWER_TYPE_SHORT, 'text' => 'Skipped', 'extraSettings' => ['next' => 3]],
+				['id' => 3, 'order' => 3, 'type' => Constants::ANSWER_TYPE_SHORT, 'text' => 'Target'],
+			],
+		];
+		$this->formsService->method('areExtraSettingsValid')->willReturn(true);
+
+		$this->formMapper->method('insert')->willReturnCallback(function (Form $form) {
+			$form->setId(42);
+			return $form;
+		});
+		$newIds = [11, 12, 13];
+		$this->questionMapper->method('insert')->willReturnCallback(function (Question $question) use (&$newIds) {
+			$question->setId(array_shift($newIds));
+			return $question;
+		});
+		$this->optionMapper->expects($this->once())
+			->method('insert')
+			->willReturnCallback(function (Option $option) {
+				$this->assertNull($option->getId());
+				$option->setId(201);
+				return $option;
+			});
+
+		$updated = [];
+		$this->questionMapper->expects($this->exactly(2))
+			->method('update')
+			->willReturnCallback(function (Question $question) use (&$updated) {
+				$updated[$question->getId()] = $question->getExtraSettings();
+				return $question;
+			});
+
+		$this->apiController->newForm(null, true, $formData);
+
+		$this->assertEquals([
+			11 => ['goTo' => [['optionId' => 201, 'target' => 13]]],
+			12 => ['next' => 13],
+		], $updated);
 	}
 }

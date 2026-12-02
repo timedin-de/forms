@@ -11,6 +11,7 @@ use OCA\Forms\Activity\ActivityManager;
 use OCA\Forms\Constants;
 use OCA\Forms\Db\Form;
 use OCA\Forms\Db\FormMapper;
+use OCA\Forms\Db\Option;
 use OCA\Forms\Db\OptionMapper;
 use OCA\Forms\Db\Question;
 use OCA\Forms\Db\QuestionMapper;
@@ -21,6 +22,7 @@ use OCA\Forms\Db\SubmissionMapper;
 use OCA\Forms\Events\FormSubmittedEvent;
 use OCA\Forms\Exception\NoSuchFormException;
 use OCA\Forms\Helper\FilePathHelper;
+use OCA\Forms\Helper\JumpHelper;
 use OCA\Forms\ResponseDefinitions;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Db\IMapperException;
@@ -114,9 +116,19 @@ class FormsService {
 		$questionList = [];
 		try {
 			$questionEntities = $this->questionMapper->findByForm($formId);
+
+			$questionIds = array_map(static fn (Question $question) => $question->getId(), $questionEntities);
+			$optionsByQuestion = [];
+			foreach ($this->optionMapper->findByQuestions($questionIds) as $optionEntity) {
+				$optionsByQuestion[$optionEntity->getQuestionId()][] = $optionEntity;
+			}
+
 			foreach ($questionEntities as $questionEntity) {
 				$question = $questionEntity->read();
-				$question['options'] = $this->getOptions($question['id']);
+				$question['options'] = array_map(
+					static fn (Option $option) => $option->read(),
+					$optionsByQuestion[$question['id']] ?? []
+				);
 				$question['accept'] = [];
 				if ($question['type'] === Constants::ANSWER_TYPE_FILE) {
 					if ($question['extraSettings']['allowedFileTypes'] ?? null) {
@@ -201,7 +213,7 @@ class FormsService {
 	 */
 	public function getForm(Form $form): array {
 		$result = $form->read();
-		$result['questions'] = $this->getQuestions($form->getId());
+		$result['questions'] = $this->canSeeQuestions($form) ? $this->getQuestions($form->getId()) : [];
 		$result['shares'] = $this->getShares($form->getId());
 
 		// Append permissions for current user.
@@ -236,39 +248,60 @@ class FormsService {
 	}
 
 	/**
-	 * Create partial form, as returned by Forms-Lists.
+	 * Create partial forms, as returned by Forms-Lists.
+	 * Submission counts are counted with at most two queries for all given forms.
 	 *
-	 * @param Form $form
-	 * @return array
+	 * @param Form[] $forms
+	 * @return list<array>
 	 * @throws IMapperException
 	 */
-	public function getPartialFormArray(Form $form): array {
-		$result = [
-			'id' => $form->getId(),
-			'hash' => $form->getHash(),
-			'title' => $form->getTitle(),
-			'expires' => $form->getExpires(),
-			'lastUpdated' => $form->getLastUpdated(),
-			'permissions' => $this->getPermissions($form),
-			'partial' => true,
-			'state' => $form->getState(),
-			'lockedBy' => $form->getLockedBy(),
-			'lockedUntil' => $form->getLockedUntil(),
-		];
+	public function getPartialFormArrays(array $forms): array {
+		$results = [];
+		$formIdsWithResultsPermission = [];
+		$formIdsWithoutResultsPermission = [];
 
-		// Append submissionCount if currentUser has permissions to see results
-		if (in_array(Constants::PERMISSION_RESULTS, $result['permissions'])) {
-			$result['submissionCount'] = $this->submissionMapper->countSubmissions($form->getId());
-		} else {
-			$userSubmissionCount = $this->submissionMapper->countSubmissions($form->getId(), $this->currentUser->getUID());
-			if ($userSubmissionCount > 0) {
-				$result['submissionCount'] = $userSubmissionCount;
-				// Append `results` permission if user has submitted to the form
-				$result['permissions'][] = Constants::PERMISSION_RESULTS;
+		foreach ($forms as $key => $form) {
+			$permissions = $this->getPermissions($form);
+			$results[$key] = [
+				'id' => $form->getId(),
+				'hash' => $form->getHash(),
+				'title' => $form->getTitle(),
+				'expires' => $form->getExpires(),
+				'opens' => $form->getOpens(),
+				'lastUpdated' => $form->getLastUpdated(),
+				'permissions' => $permissions,
+				'partial' => true,
+				'state' => $form->getState(),
+				'lockedBy' => $form->getLockedBy(),
+				'lockedUntil' => $form->getLockedUntil(),
+			];
+
+			if (in_array(Constants::PERMISSION_RESULTS, $permissions)) {
+				$formIdsWithResultsPermission[$key] = $form->getId();
+			} else {
+				$formIdsWithoutResultsPermission[$key] = $form->getId();
 			}
 		}
 
-		return $result;
+		// Append submissionCount if currentUser has permissions to see results
+		$submissionCounts = $this->submissionMapper->countSubmissionsByForms(array_values($formIdsWithResultsPermission));
+		foreach ($formIdsWithResultsPermission as $key => $formId) {
+			$results[$key]['submissionCount'] = $submissionCounts[$formId] ?? 0;
+		}
+
+		if ($formIdsWithoutResultsPermission !== [] && $this->currentUser !== null) {
+			$userSubmissionCounts = $this->submissionMapper->countSubmissionsByForms(array_values($formIdsWithoutResultsPermission), $this->currentUser->getUID());
+			foreach ($formIdsWithoutResultsPermission as $key => $formId) {
+				$userSubmissionCount = $userSubmissionCounts[$formId] ?? 0;
+				if ($userSubmissionCount > 0) {
+					$results[$key]['submissionCount'] = $userSubmissionCount;
+					// Append `results` permission if user has submitted to the form
+					$results[$key]['permissions'][] = Constants::PERMISSION_RESULTS;
+				}
+			}
+		}
+
+		return array_values($results);
 	}
 
 	/**
@@ -376,6 +409,10 @@ class FormsService {
 			throw new OCSForbiddenException('This form is no longer taking answers');
 		}
 
+		if (!$this->hasFormOpened($form)) {
+			throw new OCSForbiddenException('This form is not yet taking answers');
+		}
+
 		return $form;
 	}
 
@@ -429,6 +466,20 @@ class FormsService {
 		}
 
 		return array_values(array_unique($permissions));
+	}
+
+	/**
+	 * Can the current user see the questions of a form.
+	 * Before the opening date only users who can edit the form or see its results can see them.
+	 */
+	public function canSeeQuestions(Form $form): bool {
+		if ($this->hasFormOpened($form)) {
+			return true;
+		}
+
+		$permissions = $this->getPermissions($form);
+		return in_array(Constants::PERMISSION_EDIT, $permissions, true)
+			|| in_array(Constants::PERMISSION_RESULTS, $permissions, true);
 	}
 
 	/**
@@ -641,6 +692,24 @@ class FormsService {
 	}
 
 	/**
+	 * Check that the opening and expiration date are valid timestamps
+	 * and the form opens before it expires, `0` means not set.
+	 */
+	public static function areFormDatesValid(int $opens, int $expires): bool {
+		if ($opens < 0 || $expires < 0) {
+			return false;
+		}
+		return $opens === 0 || $expires === 0 || $opens < $expires;
+	}
+
+	/**
+	 * Check if the opening date of the form has been reached.
+	 */
+	public function hasFormOpened(Form $form): bool {
+		return $form->getOpens() <= time();
+	}
+
+	/**
 	 * Get DisplayNames to Shares
 	 *
 	 * @param array $share
@@ -820,6 +889,30 @@ class FormsService {
 		});
 	}
 
+	/**
+	 * The extra settings a question type allows, with the allowed types of their values
+	 *
+	 * @param string $questionType the question type
+	 * @return array<string, list<string>> the allowed value types by extra setting
+	 */
+	public static function getAllowedExtraSettings(string $questionType): array {
+		return match ($questionType) {
+			Constants::ANSWER_TYPE_DROPDOWN => Constants::EXTRA_SETTINGS_DROPDOWN,
+			Constants::ANSWER_TYPE_MULTIPLE => Constants::EXTRA_SETTINGS_MULTIPLE,
+			Constants::ANSWER_TYPE_MULTIPLEUNIQUE => Constants::EXTRA_SETTINGS_MULTIPLEUNIQUE,
+			Constants::ANSWER_TYPE_SHORT => Constants::EXTRA_SETTINGS_SHORT,
+			Constants::ANSWER_TYPE_LONG => Constants::EXTRA_SETTINGS_LONG,
+			Constants::ANSWER_TYPE_FILE => Constants::EXTRA_SETTINGS_FILE,
+			Constants::ANSWER_TYPE_DATE => Constants::EXTRA_SETTINGS_DATE,
+			Constants::ANSWER_TYPE_GRID => Constants::EXTRA_SETTINGS_GRID,
+			Constants::ANSWER_TYPE_RANKING => Constants::EXTRA_SETTINGS_RANKING,
+			Constants::ANSWER_TYPE_COLOR => Constants::EXTRA_SETTINGS_COLOR,
+			Constants::ANSWER_TYPE_TIME => Constants::EXTRA_SETTINGS_TIME,
+			Constants::ANSWER_TYPE_LINEARSCALE => Constants::EXTRA_SETTINGS_LINEARSCALE,
+			default => [],
+		};
+	}
+
 	/*
 	 * Validates the extraSettings
 	 *
@@ -833,18 +926,7 @@ class FormsService {
 		}
 
 		// Ensure only allowed keys are set
-		$allowed = match ($questionType) {
-			Constants::ANSWER_TYPE_DROPDOWN => Constants::EXTRA_SETTINGS_DROPDOWN,
-			Constants::ANSWER_TYPE_MULTIPLE, Constants::ANSWER_TYPE_MULTIPLEUNIQUE => Constants::EXTRA_SETTINGS_MULTIPLE,
-			Constants::ANSWER_TYPE_SHORT => Constants::EXTRA_SETTINGS_SHORT,
-			Constants::ANSWER_TYPE_FILE => Constants::EXTRA_SETTINGS_FILE,
-			Constants::ANSWER_TYPE_DATE => Constants::EXTRA_SETTINGS_DATE,
-			Constants::ANSWER_TYPE_GRID => Constants::EXTRA_SETTINGS_GRID,
-			Constants::ANSWER_TYPE_RANKING => Constants::EXTRA_SETTINGS_RANKING,
-			Constants::ANSWER_TYPE_TIME => Constants::EXTRA_SETTINGS_TIME,
-			Constants::ANSWER_TYPE_LINEARSCALE => Constants::EXTRA_SETTINGS_LINEARSCALE,
-			default => [],
-		};
+		$allowed = self::getAllowedExtraSettings($questionType);
 		// Number of keys in extraSettings but not in allowed (but not the other way round)
 		$diff = array_diff(array_keys($extraSettings), array_keys($allowed));
 		if (count($diff) > 0) {
@@ -857,6 +939,13 @@ class FormsService {
 				// Not allowed type
 				return false;
 			}
+		}
+
+		if (array_key_exists('next', $extraSettings) && !JumpHelper::isJumpTarget($extraSettings['next'])) {
+			return false;
+		}
+		if (array_key_exists('goTo', $extraSettings) && !JumpHelper::isGoToValid($extraSettings['goTo'], $questionType)) {
+			return false;
 		}
 
 		// Validate extraSettings for specific question types
@@ -983,7 +1072,78 @@ class FormsService {
 				|| isset($extraSettings['optionsHighest']) && ($extraSettings['optionsHighest'] < 2 || $extraSettings['optionsHighest'] > 10)) {
 				return false;
 			}
+
+			$subtype = $extraSettings['questionType'] ?? null;
+			if ($subtype !== null && !in_array($subtype, Constants::EXTRA_SETTINGS_LINEARSCALE_QUESTION_TYPE, true)) {
+				return false;
+			}
+
+			if ($subtype === Constants::ANSWER_LINEARSCALE_TYPE_RATING && ($extraSettings['optionsLowest'] ?? 1) !== 1) {
+				return false;
+			}
+
+			if ($subtype === Constants::ANSWER_LINEARSCALE_TYPE_PROMOTER
+				&& (($extraSettings['optionsLowest'] ?? null) !== Constants::LINEARSCALE_PROMOTER_RANGE['optionsLowest']
+				|| ($extraSettings['optionsHighest'] ?? null) !== Constants::LINEARSCALE_PROMOTER_RANGE['optionsHighest'])) {
+				return false;
+			}
+
+			if (isset($extraSettings['ratingIcon'])
+				&& ($subtype !== Constants::ANSWER_LINEARSCALE_TYPE_RATING || !in_array($extraSettings['ratingIcon'], Constants::RATING_ICONS, true))) {
+				return false;
+			}
+
+			if ($subtype === Constants::ANSWER_LINEARSCALE_TYPE_RATING
+				&& (isset($extraSettings['optionsLabelLowest']) || isset($extraSettings['optionsLabelHighest']))) {
+				return false;
+			}
+		} elseif ($questionType === Constants::ANSWER_TYPE_GRID) {
+			if (isset($extraSettings['questionType'])
+				&& !in_array($extraSettings['questionType'], Constants::EXTRA_SETTINGS_GRID_QUESTION_TYPE, true)) {
+				return false;
+			}
 		}
+		return true;
+	}
+
+	/**
+	 * Whether the jump targets are questions of the form, deleted ones included
+	 *
+	 * @param array $extraSettings the extra settings of the question, with a valid structure
+	 * @param list<Question> $formQuestions the questions of the form, deleted ones included
+	 */
+	public function areJumpsOfForm(array $extraSettings, array $formQuestions): bool {
+		$goTo = is_array($extraSettings['goTo'] ?? null) ? $extraSettings['goTo'] : [];
+		$questionIds = array_map(static fn (Question $question): int => $question->getId(), $formQuestions);
+		foreach ([$extraSettings['next'] ?? null, ...array_column($goTo, 'target')] as $target) {
+			if (is_int($target) && !in_array($target, $questionIds, true)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Remove the jumps for options that are not options of the question
+	 *
+	 * @param Question $question the question, with extra settings of a valid structure
+	 * @return bool whether jumps were removed, with the new extra settings set
+	 */
+	public function removeJumpsOfMissingOptions(Question $question): bool {
+		$extraSettings = $question->getExtraSettings();
+		$goTo = is_array($extraSettings['goTo'] ?? null) ? $extraSettings['goTo'] : [];
+		if (array_column($goTo, 'optionId') === []) {
+			return false;
+		}
+
+		$optionIds = array_map(static fn (Option $option): int => $option->getId(), $this->optionMapper->findByQuestion($question->getId()));
+		$kept = array_values(array_filter($goTo, static fn (array $jump): bool => !isset($jump['optionId']) || in_array($jump['optionId'], $optionIds, true)));
+		if (count($kept) === count($goTo)) {
+			return false;
+		}
+
+		$extraSettings['goTo'] = $kept;
+		$question->setExtraSettings($extraSettings);
 		return true;
 	}
 
@@ -1046,6 +1206,17 @@ class FormsService {
 
 	public function getFormUploadedFilesFolderPath(Form $form): string {
 		return $this->filePathHelper->getFormUploadedFilesFolderPath($form);
+	}
+
+	/**
+	 * Keep Forms upload folder name in sync with the form title.
+	 */
+	public function syncFormUploadFolderName(Form $form): void {
+		try {
+			$this->filePathHelper->syncFormUploadFolderName($form);
+		} catch (\Throwable $e) {
+			$this->logger->warning('Failed to sync form upload folder name', ['exception' => $e]);
+		}
 	}
 
 	public function getUploadedFilePath(Form $form, int $submissionId, int $questionId, ?string $questionName, string $questionText): string {

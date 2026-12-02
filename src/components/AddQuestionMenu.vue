@@ -35,24 +35,30 @@
 
 		<template v-else>
 			<NcActionButton
+				:aria-label="backLabel(activeQuestionType)"
 				:disabled="isLoadingQuestions"
 				class="question-menu__question"
 				@click="activeQuestionType = null">
 				<template #icon>
 					<NcIconSvgWrapper :svg="IconChevronLeft" />
 				</template>
-				{{ t('forms', 'Grid') }}
+				{{ answerTypesFilter[activeQuestionType].label }}
 			</NcActionButton>
 			<NcActionSeparator />
 
 			<NcActionButton
-				v-for="(answer, type) in answerTypesFilter[activeQuestionType]
-					.subtypes"
+				v-for="answer in answerTypesFilter[activeQuestionType].subtypes"
 				:key="'subtype-' + answer.label"
 				closeAfterClick
 				:disabled="isLoadingQuestions"
 				class="question-menu__question"
-				@click="onSubtypeClick(activeQuestionType, type, position)">
+				@click="
+					onSubtypeClick(
+						activeQuestionType,
+						answer.extraSettings.questionType ?? null,
+						position,
+					)
+				">
 				<template #icon>
 					<NcIconSvgWrapper :svg="answer.icon" />
 				</template>
@@ -145,11 +151,26 @@ export default defineComponent({
 
 		const onSubtypeClick = (
 			type: string,
-			subtype: string | number,
+			subtype: string | null,
 			position: number | null,
 		) => {
 			emit('addQuestion', type, subtype, position)
 			openLocal.value = false
+		}
+
+		/**
+		 * Accessible name of the entry that leaves the sub types of a question type
+		 *
+		 * @param type the question type whose sub types are shown
+		 */
+		const backLabel = (type: string): string => {
+			// TRANSLATORS Name of the entry that leaves the sub types of a question type, e.g. "Grid, back to all question types"
+			return t(
+				'forms',
+				'{type}, back to all question types',
+				{ type: props.answerTypesFilter[type].label },
+				{ escape: false, sanitize: false },
+			)
 		}
 
 		return {
@@ -157,7 +178,7 @@ export default defineComponent({
 			openLocal,
 			onPrimaryClick,
 			onSubtypeClick,
-			t,
+			backLabel,
 			IconChevronLeft,
 			IconPlus,
 		}

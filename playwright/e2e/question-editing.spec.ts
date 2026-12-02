@@ -7,7 +7,11 @@ import { expect, mergeTests } from '@playwright/test'
 import { test as formTest } from '../support/fixtures/form.ts'
 import { test as appNavigationTest } from '../support/fixtures/navigation.ts'
 import { test as randomUserTest } from '../support/fixtures/random-user.ts'
-import { QuestionType } from '../support/sections/QuestionType.ts'
+import { api } from '../support/helpers.ts'
+import {
+	LinearScaleSubtype,
+	QuestionType,
+} from '../support/sections/QuestionType.ts'
 
 const test = mergeTests(randomUserTest, appNavigationTest, formTest)
 
@@ -32,7 +36,12 @@ test.describe('Question editing lifecycle', () => {
 
 	for (const type of questionTypes) {
 		test(`Add a ${type} question`, async ({ form }) => {
-			await form.addQuestion(type)
+			await form.addQuestion(
+				type,
+				type === QuestionType.LinearScale
+					? LinearScaleSubtype.Numbers
+					: undefined,
+			)
 
 			const questions = await form.getQuestions()
 			expect(questions).toHaveLength(1)
@@ -87,6 +96,35 @@ test.describe('Question editing lifecycle', () => {
 		await expect(questions[0].titleInput).toHaveValue('Second question')
 	})
 
+	test('Saves the value of a setting chosen last in quick succession', async ({
+		form,
+		page,
+	}) => {
+		await form.addQuestion(QuestionType.LinearScale, LinearScaleSubtype.Numbers)
+		const question = (await form.getQuestions())[0]
+		await question.openActionsMenu()
+		const highest = page.getByRole('combobox', { name: 'Highest value' })
+		const saved = page.waitForResponse(
+			(response) =>
+				response.request().method() === 'PATCH'
+				&& response.request().postDataJSON()?.keyValuePairs?.extraSettings
+					!== undefined,
+		)
+
+		await highest.click()
+		await page.getByRole('option', { name: '7', exact: true }).click()
+		await highest.click()
+		await page.getByRole('option', { name: '5', exact: true }).click()
+		expect((await saved).ok()).toBeTruthy()
+
+		await page.reload()
+		await expect(
+			page
+				.getByRole('listitem', { name: /Question number \d+/i })
+				.getByRole('radio'),
+		).toHaveCount(5)
+	})
+
 	test('Clone a question', async ({ form }) => {
 		await form.addQuestion(QuestionType.Checkboxes)
 
@@ -106,4 +144,25 @@ test.describe('Question editing lifecycle', () => {
 		await expect(clone.titleInput).toHaveValue('Favorite colors')
 		await expect(clone.answerInputs).toHaveCount(2)
 	})
+})
+
+test('The editor warns about changing questions once the form has responses', async ({
+	page,
+}) => {
+	const form = await api(page.request, 'POST', '/forms')
+	const question = await api(page.request, 'POST', `/forms/${form.id}/questions`, {
+		type: 'short',
+		text: 'Name',
+	})
+	const warning = page.getByText('This form already has 1 response.')
+
+	await page.goto(`apps/forms/${form.hash}/edit`)
+	await expect(page.getByRole('textbox', { name: 'Form title' })).toBeVisible()
+	await expect(warning).toHaveCount(0)
+
+	await api(page.request, 'POST', `/forms/${form.id}/submissions`, {
+		answers: { [question.id]: ['Jane'] },
+	})
+	await page.reload()
+	await expect(warning).toBeVisible()
 })

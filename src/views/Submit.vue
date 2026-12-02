@@ -20,7 +20,14 @@
 		<NcEmptyContent
 			v-if="isLoadingForm"
 			class="forms-emptycontent"
-			:name="t('forms', 'Loading {title} …', { title: form.title })">
+			:name="
+				t(
+					'forms',
+					'Loading {title} …',
+					{ title: form.title },
+					{ escape: false, sanitize: false },
+				)
+			">
 			<template #icon>
 				<NcLoadingIcon :size="64" />
 			</template>
@@ -52,6 +59,9 @@
 			<!-- Screen-reader-only live region for submission success announcement -->
 			<div class="hidden-visually" aria-live="polite">
 				{{ successAnnouncement }}
+			</div>
+			<div class="hidden-visually" aria-live="polite">
+				{{ jumpAnnouncement }}
 			</div>
 
 			<NcEmptyContent
@@ -124,26 +134,44 @@
 					<NcIconSvgWrapper :svg="IconCheckSvg" :size="64" />
 				</template>
 			</NcEmptyContent>
+			<NcEmptyContent
+				v-else-if="isNotYetOpen"
+				class="forms-emptycontent"
+				:name="t('forms', 'Form not yet open')"
+				:description="openingMessage">
+				<template #icon>
+					<NcIconSvgWrapper :svg="IconScheduleSvg" :size="64" />
+				</template>
+			</NcEmptyContent>
 
 			<!-- Questions list -->
-			<form v-else ref="formElement" @submit.prevent="onSubmit">
+			<form
+				v-else
+				ref="formElement"
+				@invalid.capture="onInvalid"
+				@keydown.enter="onKeydownEnter"
+				@submit.prevent="onSubmit">
 				<ul>
-					<component
-						:is="answerTypes[question.type].component"
-						v-for="(question, index) in validQuestions"
-						ref="questionRefs"
-						:key="question.id"
-						v-bind="question"
-						readOnly
-						:answerType="answerTypes[question.type]"
-						:index="index + 1"
-						:maxStringLengths="maxStringLengths"
-						:values="answers[question.id]"
-						@keydown.enter="onKeydownEnter"
-						@keydown.ctrl.enter="onKeydownCtrlEnter"
-						@update:values="
-							(values: AnswerValue) => onUpdate(question, values)
-						" />
+					<KeepAlive v-for="question in validQuestions" :key="question.id">
+						<component
+							:is="answerTypes[question.type].component"
+							v-if="visibleQuestionIds.has(question.id)"
+							ref="questionRefs"
+							v-bind="question"
+							:isRequired="
+								question.isRequired
+								|| answersToChooseAgain.has(question.id)
+							"
+							:answerError="getAnswerError(question)"
+							readOnly
+							:answerType="answerTypes[question.type]"
+							:index="shownQuestions.indexOf(question) + 1"
+							:maxStringLengths="maxStringLengths"
+							:values="answers[question.id]"
+							@update:values="
+								(values: AnswerValue) => onUpdate(question, values)
+							" />
+					</KeepAlive>
 				</ul>
 				<div class="form-buttons">
 					<NcButton
@@ -161,6 +189,7 @@
 					<NcButton
 						alignment="center-reverse"
 						class="submit-button"
+						aria-keyshortcuts="Control+Enter Meta+Enter"
 						:disabled="loading"
 						type="submit"
 						variant="primary">
@@ -205,36 +234,68 @@
 			<NcDialog
 				v-model:open="showClearFormDueToChangeDialog"
 				:name="t('forms', 'Clear form')"
-				:message="
-					t(
-						'forms',
-						'The form has changed since your last visit. Do you want to clear all answers?',
-					)
-				"
 				:buttons="confirmClearFormButtons"
 				noClose
-				:closeOnClickOutside="false" />
+				:closeOnClickOutside="false">
+				<p>
+					{{ t('forms', 'The form has changed since your last visit.') }}
+				</p>
+				<p v-if="hasAnswersToDeletedQuestions">
+					{{
+						t(
+							'forms',
+							'Your answers to questions that no longer exist were removed.',
+						)
+					}}
+				</p>
+				<template v-if="questionsWithRemovedAnswers.length > 0">
+					<p>
+						{{
+							t(
+								'forms',
+								'Some of your answers are no longer offered and were removed from these questions:',
+							)
+						}}
+					</p>
+					<ul class="changed-questions">
+						<li
+							v-for="question in questionsWithRemovedAnswers"
+							:key="question.id"
+							dir="auto">
+							{{ question.text }}
+						</li>
+					</ul>
+				</template>
+				<p>{{ t('forms', 'Do you want to clear all answers?') }}</p>
+			</NcDialog>
 		</template>
 	</NcAppContent>
 </template>
 
 <script lang="ts">
-import type { FormsOption, FormsQuestion } from '../types/Entities.d.ts'
+import type {
+	FormsOption,
+	FormsQuestion,
+	GridQuestionValues,
+} from '../types/Entities.d.ts'
 
 import IconCancel from '@material-symbols/svg-400/outlined/block.svg?raw'
 import IconCheck from '@material-symbols/svg-400/outlined/check.svg?raw'
 import IconRefresh from '@material-symbols/svg-400/outlined/refresh.svg?raw'
+import IconSchedule from '@material-symbols/svg-400/outlined/schedule.svg?raw'
 import IconSend from '@material-symbols/svg-400/outlined/send.svg?raw'
 import axios from '@nextcloud/axios'
 import { showError } from '@nextcloud/dialogs'
 import { emit as emitEvent } from '@nextcloud/event-bus'
 import { loadState } from '@nextcloud/initial-state'
-import { t } from '@nextcloud/l10n'
+import { getLanguage, n, t } from '@nextcloud/l10n'
 import moment from '@nextcloud/moment'
 import { generateOcsUrl } from '@nextcloud/router'
+import debounce from 'debounce'
 import {
 	computed,
 	inject,
+	nextTick,
 	onBeforeMount,
 	onMounted,
 	onUnmounted,
@@ -263,17 +324,40 @@ import { useViewForm } from '../composables/useViewForm.ts'
 import answerTypes from '../models/AnswerTypes.ts'
 import {
 	FormState,
+	OptionType,
 	QUESTION_EXTRASETTINGS_OTHER_PREFIX,
 } from '../models/Constants.ts'
 import { PERMISSION_TYPES } from '../models/Permissions.ts'
+import { formatList, getJumps, getVisibleQuestions } from '../utils/Jumps.ts'
 import logger from '../utils/Logger.ts'
 import OcsResponse2Data from '../utils/OcsResponse2Data.ts'
 import SetWindowTitle from '../utils/SetWindowTitle.ts'
 
 const formsAppName = 'forms'
 
-type AnswerValue = string[]
+type AnswerValue = string[] | GridQuestionValues
 type AnswersMap = Record<number, AnswerValue>
+
+/**
+ * Whether an answer has values
+ *
+ * @param value the values of the answer
+ */
+function hasValues(value: AnswerValue | undefined): boolean {
+	return (
+		value !== undefined
+		&& (Array.isArray(value) ? value.length > 0 : Object.keys(value).length > 0)
+	)
+}
+
+/**
+ * Whether a question has jumps per answer
+ *
+ * @param question the question
+ */
+function hasJumpsPerAnswer(question: FormsQuestion): boolean {
+	return getJumps(question.extraSettings).length > 0
+}
 
 interface StoredAnswerState {
 	value: AnswerValue
@@ -367,13 +451,18 @@ export default defineComponent({
 			default: false,
 		},
 
+		formPreloaded: {
+			type: Boolean,
+			default: false,
+		},
+
 		sidebarOpened: {
 			type: Boolean,
 			required: true,
 		},
 	},
 
-	emits: ['update:form', 'open-sharing'],
+	emits: ['update:form', 'open-sharing', 'formPreloadConsumed'],
 
 	setup(props, { emit }) {
 		// Public submit app has no vue-router; inject returns null there.
@@ -398,10 +487,13 @@ export default defineComponent({
 		const showConfirmLeaveDialog = ref(false)
 		const showClearFormDialog = ref(false)
 		const showClearFormDueToChangeDialog = ref(false)
+		const removedAnswerQuestionIds = ref<number[]>([])
+		const hasAnswersToDeletedQuestions = ref(false)
+		const answersToChooseAgain = ref<Set<number>>(new Set())
 		const confirmButtonCallback = ref<(val: boolean) => void>(() => {})
 
 		const validQuestions = computed<SubmitQuestion[]>(() => {
-			return props.form.questions.filter((question: FormsQuestion) => {
+			return (props.form.questions ?? []).filter((question: FormsQuestion) => {
 				// All questions must have a valid title
 				if (question.text?.trim() === '') {
 					return false
@@ -420,9 +512,123 @@ export default defineComponent({
 			return new Set(validQuestions.value.map((question) => question.id))
 		})
 
+		const visibleQuestionIds = computed<Set<number>>(() => {
+			return new Set(
+				getVisibleQuestions(
+					(props.form.questions ?? []).map((question: FormsQuestion) =>
+						validQuestionsIds.value.has(question.id)
+							? question
+							: {
+									...question,
+									extraSettings: {
+										...question.extraSettings,
+										goTo: [],
+									},
+								},
+					),
+					answers.value,
+				).map((question) => question.id),
+			)
+		})
+
+		const shownQuestions = computed<SubmitQuestion[]>(() => {
+			return validQuestions.value.filter((question) =>
+				visibleQuestionIds.value.has(question.id),
+			)
+		})
+
+		const submittedAnswers = computed<AnswersMap>(() => {
+			return Object.fromEntries(
+				Object.entries(answers.value).filter(([questionId]) =>
+					visibleQuestionIds.value.has(Number(questionId)),
+				),
+			)
+		})
+
+		const jumpAnnouncement = ref('')
+		let shownBeforeAnnouncement: SubmitQuestion[] | null = null
+
+		/**
+		 * The status of the questions added to or skipped from the path, empty without changes
+		 *
+		 * @param oldQuestions the questions shown before
+		 * @param newQuestions the questions shown now
+		 */
+		function getPathChangeStatus(
+			oldQuestions: SubmitQuestion[],
+			newQuestions: SubmitQuestion[],
+		): string {
+			const oldIds = new Set(oldQuestions.map((question) => question.id))
+			const newIds = new Set(newQuestions.map((question) => question.id))
+			const added = newQuestions.filter((question) => !oldIds.has(question.id))
+			const removed = oldQuestions.filter(
+				(question) => !newIds.has(question.id),
+			)
+			return formatList(
+				[
+					added.length > 0
+						? n(
+								'forms',
+								'%n question added',
+								'%n questions added',
+								added.length,
+							)
+						: '',
+					removed.length > 0
+						? n(
+								'forms',
+								'%n question skipped',
+								'%n questions skipped',
+								removed.length,
+							)
+						: '',
+				].filter(Boolean),
+				getLanguage(),
+			)
+		}
+
+		const announcePathStatus = debounce((): void => {
+			jumpAnnouncement.value = getPathChangeStatus(
+				shownBeforeAnnouncement ?? [],
+				shownQuestions.value,
+			)
+			shownBeforeAnnouncement = null
+		}, 100)
+
+		/**
+		 * Announce the questions answers added to or skipped from the path, once for answers in quick succession
+		 *
+		 * @param oldQuestions the questions shown before the answer
+		 */
+		function announcePathChange(oldQuestions: SubmitQuestion[]): void {
+			if (
+				shownBeforeAnnouncement === null
+				&& getPathChangeStatus(oldQuestions, shownQuestions.value) === ''
+			) {
+				return
+			}
+			shownBeforeAnnouncement ??= oldQuestions
+			jumpAnnouncement.value = ''
+			announcePathStatus()
+		}
+
+		/**
+		 * Stop announcing changes of the path and empty its live region
+		 */
+		function clearPathAnnouncement(): void {
+			announcePathStatus.clear()
+			shownBeforeAnnouncement = null
+			jumpAnnouncement.value = ''
+		}
+
 		const isRequiredUsed = computed<boolean>(() => {
-			return props.form.questions.some((question: FormsQuestion) =>
-				Boolean(question.isRequired),
+			return (
+				shownQuestions.value.some((question) =>
+					answersToChooseAgain.value.has(question.id),
+				)
+				|| props.form.questions.some((question: FormsQuestion) =>
+					Boolean(question.isRequired),
+				)
 			)
 		})
 
@@ -431,6 +637,10 @@ export default defineComponent({
 		 */
 		const isExpired = computed<boolean>(() => {
 			return props.form.expires > 0 && moment().unix() > props.form.expires
+		})
+
+		const isNotYetOpen = computed<boolean>(() => {
+			return props.form.opens > moment().unix()
 		})
 
 		const isArchived = computed<boolean>(() => {
@@ -451,7 +661,12 @@ export default defineComponent({
 		 * @return - Returns true if active, otherwise false.
 		 */
 		const isActive = computed<boolean>(() => {
-			return !isArchived.value && !isClosed.value && !isExpired.value
+			return (
+				!isArchived.value
+				&& !isClosed.value
+				&& !isExpired.value
+				&& !isNotYetOpen.value
+			)
 		})
 
 		const infoMessage = computed<string>(() => {
@@ -489,9 +704,29 @@ export default defineComponent({
 				.locale(window.OC?.getLanguage())
 				.fromNow()
 			if (isExpired.value) {
-				return t('forms', 'Expired {relativeDate}.', { relativeDate })
+				return t(
+					'forms',
+					'Expired {relativeDate}.',
+					{ relativeDate },
+					{ escape: false, sanitize: false },
+				)
 			}
-			return t('forms', 'Expires {relativeDate}.', { relativeDate })
+			return t(
+				'forms',
+				'Expires {relativeDate}.',
+				{ relativeDate },
+				{ escape: false, sanitize: false },
+			)
+		})
+
+		const openingMessage = computed<string>(() => {
+			const date = moment(props.form.opens, 'X').format('LLL')
+			return t(
+				'forms',
+				'This form will open on {date}',
+				{ date },
+				{ escape: false, sanitize: false },
+			)
 		})
 
 		/**
@@ -562,9 +797,7 @@ export default defineComponent({
 			const routeSubmissionId = Array.isArray(rawSubmissionId)
 				? rawSubmissionId[0]
 				: rawSubmissionId
-			const id =
-				routeSubmissionId || loadState(formsAppName, 'submissionId', null)
-			return id ? parseInt(String(id), 10) : null
+			return routeSubmissionId ? parseInt(String(routeSubmissionId), 10) : null
 		})
 
 		/**
@@ -583,18 +816,167 @@ export default defineComponent({
 		}
 
 		/**
+		 * The values of a grid answer for rows and columns the question still has
+		 *
+		 * @param question the grid question
+		 * @param gridValues the values by row
+		 */
+		function withExistingGridCells(
+			question: SubmitQuestion,
+			gridValues: GridQuestionValues,
+		): GridQuestionValues {
+			const optionIdsByType = (optionType: OptionType) =>
+				new Set(
+					(question.options ?? [])
+						.filter((option) => option.optionType === optionType)
+						.map((option) => option.id),
+				)
+			const rowIds = optionIdsByType(OptionType.Row)
+			const columnIds = optionIdsByType(OptionType.Column)
+
+			const existingValues: GridQuestionValues = {}
+			for (const [rowId, rowValue] of Object.entries(gridValues)) {
+				if (!rowIds.has(Number(rowId))) {
+					continue
+				}
+				if (Array.isArray(rowValue)) {
+					const columns = rowValue.filter((columnId) =>
+						columnIds.has(Number(columnId)),
+					)
+					if (columns.length > 0) {
+						existingValues[Number(rowId)] = columns
+					}
+				} else if (typeof rowValue === 'object' && rowValue !== null) {
+					const cells = Object.fromEntries(
+						Object.entries(rowValue).filter(([columnId]) =>
+							columnIds.has(Number(columnId)),
+						),
+					)
+					if (Object.keys(cells).length > 0) {
+						existingValues[Number(rowId)] = cells
+					}
+				} else if (columnIds.has(Number(rowValue))) {
+					existingValues[Number(rowId)] = rowValue
+				}
+			}
+			return existingValues
+		}
+
+		/**
+		 * The values of an answer the question still offers: its options or an answer "Other" while it allows one, the rows and columns of a grid, the values within the bounds of a linear scale as their plain number
+		 *
+		 * @param question the question
+		 * @param value the values of the answer
+		 */
+		function withOfferedValues(
+			question: SubmitQuestion,
+			value: AnswerValue,
+		): AnswerValue {
+			if (!Array.isArray(value)) {
+				return question.type === 'grid'
+					? withExistingGridCells(question, value)
+					: value
+			}
+			if (question.type === 'linearscale') {
+				const lowest = Number(question.extraSettings?.optionsLowest ?? 1)
+				const highest = Number(question.extraSettings?.optionsHighest ?? 5)
+				return value
+					.filter((choice) => /^\d+$/.test(String(choice)))
+					.map((choice) => String(Number(choice)))
+					.filter(
+						(choice) =>
+							Number(choice) >= lowest && Number(choice) <= highest,
+					)
+			}
+			if (!answerTypes[question.type]?.predefined) {
+				return value
+			}
+			return value.filter(
+				(choice) =>
+					(question.options ?? []).some(
+						(option) => String(option.id) === String(choice),
+					)
+					|| (!!question.extraSettings?.allowOtherAnswer
+						&& String(choice).startsWith(
+							QUESTION_EXTRASETTINGS_OTHER_PREFIX,
+						)),
+			)
+		}
+
+		/**
+		 * Number of values in an answer, counting each cell of a grid
+		 *
+		 * @param value the values of the answer
+		 */
+		function countValues(value: AnswerValue): number {
+			if (Array.isArray(value)) {
+				return value.length
+			}
+			return Object.values(value).reduce<number>(
+				(count, rowValue) =>
+					count
+					+ (Array.isArray(rowValue)
+						? rowValue.length
+						: typeof rowValue === 'object' && rowValue !== null
+							? Object.keys(rowValue).length
+							: 1),
+				0,
+			)
+		}
+
+		/**
+		 * Remember a question that lost an earlier answer because it is no longer offered
+		 *
+		 * @param questionId the id of the question
+		 */
+		function noteRemovedAnswer(questionId: number): void {
+			if (!removedAnswerQuestionIds.value.includes(questionId)) {
+				removedAnswerQuestionIds.value.push(questionId)
+			}
+			showClearFormDueToChangeDialog.value = true
+		}
+
+		/**
+		 * The values of an earlier answer the question still offers, remembering the question if any were removed
+		 *
+		 * @param question the question
+		 * @param value the values of the earlier answer
+		 */
+		function withOfferedEarlierValues(
+			question: SubmitQuestion,
+			value: AnswerValue,
+		): AnswerValue {
+			const offered = withOfferedValues(question, value)
+			if (countValues(offered) < countValues(value)) {
+				noteRemovedAnswer(question.id)
+			}
+			return offered
+		}
+
+		const questionsWithRemovedAnswers = computed(() =>
+			validQuestions.value.filter((question) =>
+				removedAnswerQuestionIds.value.includes(question.id),
+			),
+		)
+
+		/**
 		 * Initialize answers from saved state in LocalStorage
 		 */
 		function initFromLocalStorage(): void {
 			const savedState = getFormValuesFromLocalStorage()
-			if (!savedState) {
+			if (!savedState || !props.form.questions) {
 				return
 			}
 
+			const questions = new Map(
+				validQuestions.value.map((question) => [question.id, question]),
+			)
 			const localAnswers: AnswersMap = {}
 			for (const [questionId, answer] of Object.entries(savedState)) {
+				const question = questions.get(parseInt(questionId, 10))
 				// Clean up answers for questions that do not exist anymore
-				if (!validQuestionsIds.value.has(parseInt(questionId, 10))) {
+				if (!question) {
+					hasAnswersToDeletedQuestions.value = true
 					showClearFormDueToChangeDialog.value = true
 					logger.debug('Question does not exist anymore', {
 						questionId,
@@ -602,12 +984,12 @@ export default defineComponent({
 					continue
 				}
 
-				localAnswers[parseInt(questionId, 10)] = [
-					'QuestionMultiple',
-					'QuestionRanking',
-				].includes(answer.type)
-					? answer.value.map(String)
+				const value = ['QuestionMultiple', 'QuestionRanking'].includes(
+					answer.type,
+				)
+					? (answer.value as string[]).map(String)
 					: answer.value
+				localAnswers[question.id] = withOfferedEarlierValues(question, value)
 			}
 			answers.value = localAnswers
 		}
@@ -633,6 +1015,35 @@ export default defineComponent({
 			localStorage.setItem(
 				`nextcloud_forms_${props.publicView ? props.shareHash : props.hash}`,
 				stringified,
+			)
+		}
+
+		/**
+		 * Replace the stored draft with all current answers (e.g. after loading a submission)
+		 */
+		function saveAllAnswersToLocalStorage(): void {
+			if (!props.isLoggedIn) {
+				return
+			}
+			const state: StoredAnswersMap = {}
+			for (const question of validQuestions.value) {
+				const value = answers.value[question.id]
+				if (
+					value === undefined
+					|| (Array.isArray(value)
+						? value.length === 0
+						: Object.keys(value).length === 0)
+				) {
+					continue
+				}
+				state[`${question.id}`] = {
+					value,
+					type: answerTypes[question.type].component.name ?? '',
+				}
+			}
+			localStorage.setItem(
+				`nextcloud_forms_${props.publicView ? props.shareHash : props.hash}`,
+				JSON.stringify(state),
 			)
 		}
 
@@ -666,6 +1077,7 @@ export default defineComponent({
 				)
 
 				const loaded: AnswersMap = {}
+				const otherAnswerIdsWithJumps = new Set<number>()
 				const loadedAnswers =
 					OcsResponse2Data<LoadedSubmissionResponse>(response).answers
 				for (const answer of loadedAnswers) {
@@ -676,10 +1088,14 @@ export default defineComponent({
 					if (!loaded[questionId]) {
 						loaded[questionId] = []
 					}
+					// Grid answers get replaced by a values-object below, all
+					// other question types collect their answers in this list
+					const questionAnswers = loaded[questionId] as string[]
 
 					logger.debug(`questionId: ${questionId}, answerId: ${answer.id}`)
 					// Clean up answers for questions that do not exist anymore
 					if (!validQuestionsIds.value.has(questionId)) {
+						hasAnswersToDeletedQuestions.value = true
 						showClearFormDueToChangeDialog.value = true
 						logger.debug('Question does not exist anymore', {
 							questionId,
@@ -695,10 +1111,19 @@ export default defineComponent({
 					}
 					if (question.type === 'ranking') {
 						try {
-							loaded[questionId].push(...JSON.parse(text).map(String))
+							questionAnswers.push(...JSON.parse(text).map(String))
 						} catch (error) {
 							logger.debug(
 								`Could not parse ranking answer ${text} for question ${questionId}`,
+								{ error },
+							)
+						}
+					} else if (question.type === 'grid') {
+						try {
+							loaded[questionId] = JSON.parse(text)
+						} catch (error) {
+							logger.debug(
+								`Could not parse grid answer ${text} for question ${questionId}`,
 								{ error },
 							)
 						}
@@ -711,20 +1136,23 @@ export default defineComponent({
 							(option) => option.text === text,
 						)
 						if (option.length > 0) {
-							loaded[questionId].push(String(option[0].id))
+							questionAnswers.push(String(option[0].id))
 						} else if (
 							question.extraSettings?.allowOtherAnswer
-							&& !loaded[questionId].some((localAnswer) =>
+							&& !questionAnswers.some((localAnswer) =>
 								String(localAnswer).startsWith(
 									QUESTION_EXTRASETTINGS_OTHER_PREFIX,
 								),
 							)
 						) {
-							loaded[questionId].push(
+							questionAnswers.push(
 								QUESTION_EXTRASETTINGS_OTHER_PREFIX + text,
 							)
+							if (hasJumpsPerAnswer(question)) {
+								otherAnswerIdsWithJumps.add(questionId)
+							}
 						} else {
-							// error handling
+							noteRemovedAnswer(questionId)
 							logger.debug(
 								`option ${text} could not be mapped to an option for question ${questionId}`,
 							)
@@ -738,11 +1166,46 @@ export default defineComponent({
 							`Skipping file answer for question ${questionId} — cannot restore uploaded files`,
 						)
 					} else {
-						loaded[questionId].push(text)
+						questionAnswers.push(text)
 					}
 				}
 
+				for (const question of validQuestions.value) {
+					if (loaded[question.id] !== undefined) {
+						loaded[question.id] = withOfferedEarlierValues(
+							question,
+							loaded[question.id],
+						)
+					}
+				}
 				answers.value = loaded
+				if (
+					Object.entries(loaded).some(
+						([questionId, value]) =>
+							!visibleQuestionIds.value.has(Number(questionId))
+							&& hasValues(value),
+					)
+				) {
+					showClearFormDueToChangeDialog.value = true
+					otherAnswerIdsWithJumps.forEach((questionId) => {
+						delete loaded[questionId]
+					})
+					answers.value = { ...loaded }
+				}
+				answersToChooseAgain.value = new Set(
+					validQuestions.value
+						.filter(
+							(question) =>
+								hasJumpsPerAnswer(question)
+								&& loadedAnswers.some(
+									(answer) =>
+										Number(answer.questionId) === question.id,
+								)
+								&& !hasValues(loaded[question.id]),
+						)
+						.map((question) => question.id),
+				)
+				saveAllAnswersToLocalStorage()
 			} catch (error) {
 				logger.error('Error while loading response', { error })
 				showError(
@@ -752,16 +1215,52 @@ export default defineComponent({
 		}
 
 		/**
+		 * The error of a question whose earlier answer the form no longer offers, while it has no new answer
+		 *
+		 * @param question the question
+		 */
+		function getAnswerError(question: SubmitQuestion): string | null {
+			return answersToChooseAgain.value.has(question.id)
+				&& !hasValues(answers.value[question.id])
+				? t(
+						'forms',
+						'Your earlier answer is no longer available. Choose again.',
+					)
+				: null
+		}
+
+		/**
+		 * Focus the first shown question whose earlier answer the form no longer offers
+		 */
+		async function focusAnswerToChooseAgain(): Promise<void> {
+			const index = shownQuestions.value.findIndex((question) =>
+				answersToChooseAgain.value.has(question.id),
+			)
+			if (index === -1) {
+				return
+			}
+			await nextTick()
+			formElement.value
+				?.querySelectorAll(':scope > ul > li')
+				[index]?.querySelector<HTMLElement>(
+					'input, select, textarea, button',
+				)
+				?.focus()
+		}
+
+		/**
 		 * Update answers of a give value
 		 *
 		 * @param question The question to answer
 		 * @param values The new values
 		 */
 		function onUpdate(question: SubmitQuestion, values: AnswerValue): void {
+			const shownBefore = shownQuestions.value
 			answers.value = {
 				...answers.value,
 				[question.id]: values,
 			}
+			announcePathChange(shownBefore)
 			addFormFieldToLocalStorage(question)
 		}
 
@@ -779,31 +1278,75 @@ export default defineComponent({
 		}
 
 		/**
-		 * On Enter, focus next form-element
-		 * Last form element is the submit button, the form submits on enter then
+		 * Submit the form on Ctrl+Enter or Cmd+Enter in any input or text area.
+		 * On Enter with other or no modifiers in a single-line input, focus the
+		 * next form control instead of submitting, skipping field sets, the other
+		 * radio buttons of the same group and the button that clears the form.
+		 * Enter that confirms an IME composition is left to the input method.
 		 *
 		 * @param event The fired event.
 		 */
-		function onKeydownEnter(
-			event: KeyboardEvent & { originalTarget?: EventTarget | null },
-		): void {
+		function onKeydownEnter(event: KeyboardEvent): void {
+			const target = event.target
+			if (
+				event.defaultPrevented
+				|| event.isComposing
+				|| event.keyCode === 229
+				|| !(
+					target instanceof HTMLInputElement
+					|| target instanceof HTMLTextAreaElement
+				)
+			) {
+				return
+			}
+			if (event.ctrlKey || event.metaKey) {
+				event.preventDefault()
+				formElement.value?.requestSubmit()
+				return
+			}
+			if (target instanceof HTMLTextAreaElement || target.type === 'file') {
+				return
+			}
+			event.preventDefault()
+
 			const formInputs = Array.from(
 				formElement.value?.elements ?? [],
 			) as HTMLElement[]
-			const sourceInputIndex = formInputs.findIndex(
-				(input) => input === (event.originalTarget ?? event.target),
-			)
-
-			// Focus next form element
-			formInputs[sourceInputIndex + 1]?.focus()
+			formInputs
+				.slice(formInputs.indexOf(target) + 1)
+				.find(
+					(input) =>
+						!(input instanceof HTMLFieldSetElement)
+						&& (input as HTMLButtonElement).type !== 'reset'
+						&& !(
+							target.type === 'radio'
+							&& (input as HTMLInputElement).name === target.name
+						),
+				)
+				?.focus()
 		}
 
+		let invalidShown = false
+
 		/**
-		 * Ctrl+Enter typically fires submit on forms.
-		 * Some inputs do automatically, while some need explicit handling
+		 * Bring the first invalid question of a submit attempt into view and focus
+		 * its input. The questions handle the invalid event themselves, which
+		 * stops the browser from doing so.
+		 *
+		 * @param event The invalid event of one input.
 		 */
-		function onKeydownCtrlEnter(): void {
-			formElement.value?.requestSubmit()
+		function onInvalid(event: Event): void {
+			if (invalidShown) {
+				return
+			}
+			invalidShown = true
+			setTimeout(() => {
+				invalidShown = false
+			})
+
+			const input = event.target as HTMLElement
+			input.focus({ preventScroll: true })
+			input.closest('.question')?.scrollIntoView({ block: 'center' })
 		}
 
 		/*
@@ -879,9 +1422,11 @@ export default defineComponent({
 
 				// in case no answer is set or all are empty show the confirmation dialog
 				if (
-					Object.keys(answers.value).length === 0
-					|| Object.values(answers.value).every(
-						(localAnswers) => localAnswers.length === 0,
+					Object.keys(submittedAnswers.value).length === 0
+					|| Object.values(submittedAnswers.value).every((localAnswers) =>
+						Array.isArray(localAnswers)
+							? localAnswers.length === 0
+							: Object.keys(localAnswers).length === 0,
 					)
 				) {
 					showConfirmEmptyModal.value = true
@@ -913,7 +1458,7 @@ export default defineComponent({
 							},
 						),
 						{
-							answers: answers.value,
+							answers: submittedAnswers.value,
 						},
 					)
 				} else {
@@ -922,25 +1467,35 @@ export default defineComponent({
 							id: props.form.id,
 						}),
 						{
-							answers: answers.value,
+							answers: submittedAnswers.value,
 							shareHash: props.shareHash,
 						},
 					)
 				}
 				submitForm.value = true
 				success.value = true
+				answersToChooseAgain.value = new Set()
 				deleteFormFieldFromLocalStorage()
 				emitEvent('forms:last-updated:set', props.form.id)
 			} catch (error) {
-				const errorMessage = (
+				const response = (
 					error as {
 						response?: {
+							status?: number
 							data?: { ocs?: { meta?: { message?: string } } }
 						}
 					}
-				).response?.data?.ocs?.meta?.message
+				).response
+				const errorMessage = response?.data?.ocs?.meta?.message
 				logger.error('Error while submitting the form', { error })
-				if (errorMessage) {
+				if (response?.status === 429) {
+					showError(
+						t(
+							'forms',
+							'Too many submissions. Please wait a minute and try again.',
+						),
+					)
+				} else if (errorMessage) {
 					showError(
 						t(
 							'forms',
@@ -974,16 +1529,27 @@ export default defineComponent({
 		 */
 		function resetData(): void {
 			answers.value = {}
+			clearPathAnnouncement()
 			loading.value = false
 			showConfirmLeaveDialog.value = false
 			showClearFormDialog.value = false
 			showClearFormDueToChangeDialog.value = false
+			removedAnswerQuestionIds.value = []
+			hasAnswersToDeletedQuestions.value = false
+			answersToChooseAgain.value = new Set()
 			success.value = false
 			submitForm.value = false
 		}
 
+		watch(showClearFormDueToChangeDialog, (open: boolean): void => {
+			if (!open) {
+				void focusAnswerToChooseAgain()
+			}
+		})
+
 		watch(success, (newVal: boolean): void => {
 			if (newVal) {
+				clearPathAnnouncement()
 				// Delay populating the live region to avoid the announcement being
 				// swallowed by the simultaneous large DOM change (form replaced by
 				// success view). Screen readers need a moment to process the new DOM
@@ -1000,7 +1566,7 @@ export default defineComponent({
 
 		watch(
 			() => props.hash,
-			(): void => {
+			async (hash: string): Promise<void> => {
 				// If public view, abort. Should normally not occur.
 				if (props.publicView) {
 					logger.error('Hash changed on public view. Aborting.')
@@ -1008,11 +1574,26 @@ export default defineComponent({
 				}
 				resetData()
 				// Fetch full form on change
-				void viewForm.fetchFullForm(props.form.id)
+				await viewForm.fetchFullForm(props.form.id)
+				if (hash !== props.hash) {
+					return
+				}
 				initFromLocalStorage()
 				SetWindowTitle(viewForm.formTitle.value)
 			},
 		)
+
+		watch(submissionId, async (): Promise<void> => {
+			if (props.publicView || !props.isLoggedIn) {
+				return
+			}
+			resetData()
+			if (submissionId.value) {
+				await fetchSubmission()
+			} else {
+				initFromLocalStorage()
+			}
+		})
 
 		// Navigation guards only work inside the routed Forms app, not the public submit entry.
 		if (!props.publicView) {
@@ -1045,12 +1626,16 @@ export default defineComponent({
 
 		onUnmounted((): void => {
 			window.removeEventListener('beforeunload', beforeWindowUnload)
+			clearPathAnnouncement()
 		})
 
 		onBeforeMount(async (): Promise<void> => {
-			// Public Views get their form by initial-state from parent. No fetch necessary.
-			if (props.publicView) {
+			// Public and freshly preloaded forms do not need another fetch.
+			if (props.publicView || props.formPreloaded) {
 				viewForm.isLoadingForm.value = false
+				if (props.formPreloaded) {
+					emit('formPreloadConsumed')
+				}
 			} else {
 				await viewForm.fetchFullForm(props.form.id)
 			}
@@ -1077,19 +1662,27 @@ export default defineComponent({
 			...viewForm,
 			answerTypes,
 			answers,
+			questionsWithRemovedAnswers,
+			hasAnswersToDeletedQuestions,
+			answersToChooseAgain,
+			getAnswerError,
+			jumpAnnouncement,
+			shownQuestions,
 			confirmClearFormButtons,
 			confirmEmptyModalButtons,
 			confirmLeaveFormButtons,
 			expirationMessage,
+			openingMessage,
 			formElement,
 			hasAnswers,
 			infoMessage,
 			isArchived,
 			isClosed,
 			isExpired,
+			isNotYetOpen,
 			isMaxSubmissionsReached,
 			loading,
-			onKeydownCtrlEnter,
+			onInvalid,
 			onKeydownEnter,
 			onSubmit,
 			onUpdate,
@@ -1104,8 +1697,10 @@ export default defineComponent({
 			successAnnouncement,
 			updateQuestionValues,
 			validQuestions,
+			visibleQuestionIds,
 			title,
 			IconCheckSvg: IconCheck,
+			IconScheduleSvg: IconSchedule,
 			IconRefreshSvg: IconRefresh,
 			IconSendSvg: IconSend,
 			t,
@@ -1147,14 +1742,12 @@ export default defineComponent({
 	// Title & description header
 	header {
 		margin-block-end: 24px;
-		margin-inline-start: var(--default-clickable-area);
+		padding-inline-start: calc(var(--default-clickable-area) / 2);
 
 		.form-title,
 		.form-desc,
 		.info-message {
-			width: calc(
-				100% - 58px
-			); // margin of header, needed if screen is < 806px (max-width + margin-left)
+			width: calc(100% - 58px + var(--default-clickable-area) / 2);
 			font-size: 100%;
 			padding-block: 0;
 			padding-inline: 18px;
@@ -1214,5 +1807,11 @@ export default defineComponent({
 			padding-inline-start: 20px;
 		}
 	}
+}
+
+.changed-questions {
+	list-style: disc;
+	padding-inline-start: calc(var(--default-grid-baseline) * 5);
+	margin-block: var(--default-grid-baseline);
 }
 </style>

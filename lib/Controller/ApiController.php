@@ -7,6 +7,8 @@
 
 namespace OCA\Forms\Controller;
 
+use OCA\Forms\AuditLog\AuditLogger;
+use OCA\Forms\AuditLog\Operation;
 use OCA\Forms\BackgroundJob\DeleteQuestionFoldersJob;
 use OCA\Forms\BackgroundJob\SyncSubmissionsWithLinkedFileJob;
 use OCA\Forms\Constants;
@@ -23,20 +25,25 @@ use OCA\Forms\Db\SubmissionMapper;
 use OCA\Forms\Db\UploadedFile;
 use OCA\Forms\Db\UploadedFileMapper;
 use OCA\Forms\Exception\NoSuchFormException;
+use OCA\Forms\Helper\FilePathHelper;
+use OCA\Forms\Helper\JumpHelper;
 use OCA\Forms\ResponseDefinitions;
 use OCA\Forms\Service\ConfigService;
 use OCA\Forms\Service\ConfirmationEmailService;
 use OCA\Forms\Service\FormsService;
 use OCA\Forms\Service\SubmissionService;
+use OCP\App\IAppManager;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Db\IMapperException;
 use OCP\AppFramework\Http;
+use OCP\AppFramework\Http\Attribute\AnonRateLimit;
 use OCP\AppFramework\Http\Attribute\ApiRoute;
 use OCP\AppFramework\Http\Attribute\BruteForceProtection;
 use OCP\AppFramework\Http\Attribute\CORS;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\Attribute\PublicPage;
+use OCP\AppFramework\Http\Attribute\UserRateLimit;
 use OCP\AppFramework\Http\DataDownloadResponse;
 use OCP\AppFramework\Http\DataResponse;
 use OCP\AppFramework\OCS\OCSBadRequestException;
@@ -62,8 +69,9 @@ use Psr\Log\LoggerInterface;
  * @psalm-import-type FormsOrder from ResponseDefinitions
  * @psalm-import-type FormsPartialForm from ResponseDefinitions
  * @psalm-import-type FormsQuestion from ResponseDefinitions
+ * @psalm-import-type FormsQuestionOrder from ResponseDefinitions
  * @psalm-import-type FormsQuestionType from ResponseDefinitions
- * @psalm-import-type FormsQuestionGridCellType from ResponseDefinitions
+ * @psalm-import-type FormsQuestionSubtype from ResponseDefinitions
  * @psalm-import-type FormsSubmission from ResponseDefinitions
  * @psalm-import-type FormsSubmissions from ResponseDefinitions
  * @psalm-import-type FormsUploadedFile from ResponseDefinitions
@@ -76,6 +84,7 @@ class ApiController extends OCSController {
 		IRequest $request,
 		IUserSession $userSession,
 		private readonly AnswerMapper $answerMapper,
+		private readonly FilePathHelper $filePathHelper,
 		private readonly FormMapper $formMapper,
 		private readonly OptionMapper $optionMapper,
 		private readonly QuestionMapper $questionMapper,
@@ -86,12 +95,14 @@ class ApiController extends OCSController {
 		private readonly SubmissionService $submissionService,
 		private readonly IL10N $l10n,
 		private readonly LoggerInterface $logger,
+		private readonly IAppManager $appManager,
 		private readonly IUserManager $userManager,
 		private readonly IRootFolder $rootFolder,
 		private readonly UploadedFileMapper $uploadedFileMapper,
 		private readonly IMimeTypeDetector $mimeTypeDetector,
 		private readonly IJobList $jobList,
 		private readonly ISecureRandom $secureRandom,
+		private readonly AuditLogger $auditLogger,
 	) {
 		parent::__construct($appName, $request);
 		$this->currentUser = $userSession->getUser();
@@ -126,19 +137,15 @@ class ApiController extends OCSController {
 	#[NoAdminRequired()]
 	#[ApiRoute(verb: 'GET', url: '/api/v3/forms')]
 	public function getForms(string $type = 'owned'): DataResponse {
-		$result = [];
-
 		if ($type === 'owned') {
 			$forms = $this->formMapper->findAllByOwnerId($this->currentUser->getUID());
-			foreach ($forms as $form) {
-				$result[] = $this->formsService->getPartialFormArray($form);
-			}
 		} elseif ($type === 'shared') {
 			$forms = $this->formsService->getSharedForms($this->currentUser);
-			$result = array_values(array_map($this->formsService->getPartialFormArray(...), $forms));
 		} else {
 			throw new OCSBadRequestException('wrong form type supplied');
 		}
+
+		$result = $this->formsService->getPartialFormArrays($forms);
 
 		return new DataResponse($result, Http::STATUS_OK);
 	}
@@ -148,8 +155,19 @@ class ApiController extends OCSController {
 	 * Return a copy of the form if the parameter $fromId is set
 	 *
 	 * @param ?int $fromId (optional) Id of the form that should be cloned
+	 * @param ?bool $import (optional) If it should import the form from post body
+	 * @param ?array<string, mixed> $formData (optional) The formdata to import
 	 * @return DataResponse<Http::STATUS_CREATED, FormsForm, array{}>
 	 * @throws OCSForbiddenException The user is not allowed to create forms
+	 * @throws OCSBadRequestException Cannot use both fromId and import parameters
+	 * @throws OCSBadRequestException Invalid form data: missing questions
+	 * @throws OCSBadRequestException Invalid form data: unknown properties
+	 * @throws OCSBadRequestException Invalid question data: missing id
+	 * @throws OCSBadRequestException Invalid question data: unknown properties
+	 * @throws OCSBadRequestException Invalid question data: invalid type
+	 * @throws OCSBadRequestException Invalid question data: datetime type no longer supported
+	 * @throws OCSBadRequestException Invalid question data: invalid extraSettings
+	 * @throws OCSBadRequestException Invalid option data: unknown properties
 	 *
 	 * 201: the created form
 	 */
@@ -157,14 +175,19 @@ class ApiController extends OCSController {
 	#[NoAdminRequired()]
 	#[BruteForceProtection(action: 'form')]
 	#[ApiRoute(verb: 'POST', url: '/api/v3/forms')]
-	public function newForm(?int $fromId = null): DataResponse {
+	public function newForm(?int $fromId = null, ?bool $import = false, ?array $formData = []): DataResponse {
 		// Check if user is allowed
 		if (!$this->configService->canCreateForms()) {
 			$this->logger->debug('This user is not allowed to create Forms.');
 			throw new OCSForbiddenException('This user is not allowed to create Forms.');
 		}
 
-		if ($fromId === null) {
+		// Validate mutually exclusive parameters
+		if ($fromId !== null && $import === true) {
+			throw new OCSBadRequestException('Cannot use both fromId and import parameters');
+		}
+
+		if ($fromId === null && $import !== true) {
 			// Create Form
 			$form = new Form();
 			$form->setOwnerId($this->currentUser->getUID());
@@ -179,36 +202,130 @@ class ApiController extends OCSController {
 			$form->setAllowEditSubmissions(false);
 			$form->setShowExpiration(false);
 			$form->setExpires(0);
+			$form->setOpens(0);
 			$form->setIsAnonymous(false);
 
 			$this->formMapper->insert($form);
+			$this->auditLogger->log(Operation::FormCreated, 'Form %s was created by "%s"', [
+				'formId' => $form->getId(),
+				'ownerId' => $form->getOwnerId(),
+				'sourceFormId' => null,
+			]);
+		} elseif ($import === true) {
+			if (!isset($formData['questions']) || !\is_array($formData['questions'])) {
+				throw new OCSBadRequestException('Invalid form data: missing questions');
+			}
+			$questions = $formData['questions'];
+			$oldConfirmationEmailQuestionId = $formData['confirmationEmailQuestionId'] ?? null;
+			unset($formData['questions']);
+
+			// Validate form data whitelist
+			$allowedFormProperties = [
+				'title', 'description', 'access', 'expires', 'opens', 'isAnonymous',
+				'submitMultiple', 'allowEditSubmissions', 'showExpiration',
+				'submissionMessage', 'maxSubmissions', 'confirmationEmailEnabled',
+				'confirmationEmailSubject', 'confirmationEmailBody', 'confirmationEmailQuestionId',
+				'allowComments',
+			];
+			$invalidKeys = array_diff(array_keys($formData), $allowedFormProperties);
+			if (!empty($invalidKeys)) {
+				throw new OCSBadRequestException('Invalid form data: unknown properties: ' . implode(', ', $invalidKeys));
+			}
+
+			// Validate all questions and options before inserting anything,
+			// so an invalid file does not leave a partially imported form behind
+			$allowedQuestionProperties = ['id', 'order', 'type', 'isRequired', 'text', 'name', 'description', 'extraSettings', 'options'];
+			$allowedOptionProperties = ['id', 'text', 'order', 'optionType'];
+			foreach ($questions as $question) {
+				if (!\is_array($question) || !\is_int($question['id'] ?? null)) {
+					throw new OCSBadRequestException('Invalid question data: missing id');
+				}
+
+				$invalidQuestionKeys = array_diff(array_keys($question), $allowedQuestionProperties);
+				if (!empty($invalidQuestionKeys)) {
+					throw new OCSBadRequestException('Invalid question data: unknown properties: ' . implode(', ', $invalidQuestionKeys));
+				}
+
+				$type = $question['type'] ?? null;
+				if (!\in_array($type, Constants::ANSWER_TYPES, true)) {
+					throw new OCSBadRequestException('Invalid question data: invalid type');
+				}
+
+				if ($type === Constants::ANSWER_TYPE_DATETIME) {
+					throw new OCSBadRequestException('Invalid question data: datetime type no longer supported');
+				}
+
+				$extraSettings = $question['extraSettings'] ?? [];
+				if (!\is_array($extraSettings)
+					|| (!empty($extraSettings) && !$this->formsService->areExtraSettingsValid($extraSettings, $type))) {
+					throw new OCSBadRequestException('Invalid question data: invalid extraSettings');
+				}
+
+				$options = $question['options'] ?? [];
+				if (!\is_array($options)) {
+					throw new OCSBadRequestException('Invalid option data: unknown properties');
+				}
+				foreach ($options as $option) {
+					$invalidOptionKeys = \is_array($option) ? array_diff(array_keys($option), $allowedOptionProperties) : ['(not an object)'];
+					if (!empty($invalidOptionKeys)) {
+						throw new OCSBadRequestException('Invalid option data: unknown properties: ' . implode(', ', $invalidOptionKeys));
+					}
+				}
+			}
+
+			$formData = $this->setDefaults($formData);
+
+			$form = Form::fromParams($formData);
+			$this->formMapper->insert($form);
+
+			$questionIdMap = [];
+			$optionIdMaps = [];
+			$newQuestions = [];
+			foreach ($questions as $questionData) {
+				$oldQuestionId = $questionData['id'];
+				$options = $questionData['options'] ?? [];
+				unset($questionData['id'], $questionData['options']);
+
+				$questionData['formId'] = $form->getId();
+				$newQuestion = Question::fromParams($questionData);
+				$this->questionMapper->insert($newQuestion);
+				$questionIdMap[$oldQuestionId] = $newQuestion->getId();
+				$newQuestions[] = $newQuestion;
+
+				if ($oldConfirmationEmailQuestionId !== null && $oldConfirmationEmailQuestionId === $oldQuestionId) {
+					$form->setConfirmationEmailQuestionId($newQuestion->getId());
+				}
+
+				foreach ($options as $optionData) {
+					$oldOptionId = $optionData['id'] ?? null;
+					unset($optionData['id']);
+					$optionData['questionId'] = $newQuestion->getId();
+					$newOption = Option::fromParams($optionData);
+					$this->optionMapper->insert($newOption);
+					if (\is_int($oldOptionId)) {
+						$optionIdMaps[$newQuestion->getId()][$oldOptionId] = $newOption->getId();
+					}
+				}
+			}
+
+			foreach (JumpHelper::mapJumpsOfCopies($newQuestions, $questionIdMap, $optionIdMaps) as $newQuestion) {
+				$this->questionMapper->update($newQuestion);
+			}
+
+			$this->formMapper->update($form);
+			$this->auditLogger->log(Operation::FormCreated, 'Form %s was created by "%s"', [
+				'formId' => $form->getId(),
+				'ownerId' => $form->getOwnerId(),
+				'sourceFormId' => null,
+			]);
 		} else {
 			$oldForm = $this->formsService->getFormIfAllowed($fromId, Constants::PERMISSION_EDIT);
 
 			// Read old form, (un)set new form specific data, extend title
 			$formData = $oldForm->read();
-			unset($formData['id']);
-			unset($formData['created']);
-			unset($formData['lastUpdated']);
-			unset($formData['state']);
-			unset($formData['fileId']);
-			unset($formData['fileFormat']);
-			unset($formData['lockedBy']);
-			unset($formData['lockedUntil']);
-			unset($formData['confirmationEmailQuestionId']);
-			$formData['ownerId'] = $this->currentUser->getUID();
-			$formData['hash'] = $this->formsService->generateFormHash();
+			$formData = $this->setDefaults($formData);
 			// TRANSLATORS Appendix to the form Title of a duplicated/copied form.
 			$formData['title'] .= ' - ' . $this->l10n->t('Copy');
-			$formData['access'] = [
-				'permitAllUsers' => false,
-				'showToAllUsers' => false,
-			];
-			$formData['submitMultiple'] = false;
-			$formData['allowEditSubmissions'] = false;
-			$formData['showExpiration'] = false;
-			$formData['expires'] = 0;
-			$formData['isAnonymous'] = false;
 
 			$form = Form::fromParams($formData);
 			$this->formMapper->insert($form);
@@ -216,6 +333,9 @@ class ApiController extends OCSController {
 			// Get Questions, set new formId, reinsert
 			$questions = $this->questionMapper->findByForm($oldForm->getId());
 			$oldConfirmationEmailQuestionId = $oldForm->getConfirmationEmailQuestionId();
+			$questionIdMap = [];
+			$optionIdMaps = [];
+			$newQuestions = [];
 
 			foreach ($questions as $oldQuestion) {
 				$questionData = $oldQuestion->read();
@@ -224,6 +344,8 @@ class ApiController extends OCSController {
 				$questionData['formId'] = $form->getId();
 				$newQuestion = Question::fromParams($questionData);
 				$this->questionMapper->insert($newQuestion);
+				$questionIdMap[$oldQuestion->getId()] = $newQuestion->getId();
+				$newQuestions[] = $newQuestion;
 
 				if (isset($oldConfirmationEmailQuestionId) && $oldConfirmationEmailQuestionId === $oldQuestion->getId()) {
 					$form->setConfirmationEmailQuestionId($newQuestion->getId());
@@ -238,20 +360,58 @@ class ApiController extends OCSController {
 					$optionData['questionId'] = $newQuestion->getId();
 					$newOption = Option::fromParams($optionData);
 					$this->optionMapper->insert($newOption);
+					$optionIdMaps[$newQuestion->getId()][$oldOption->getId()] = $newOption->getId();
 				}
 			}
 
+			foreach (JumpHelper::mapJumpsOfCopies($newQuestions, $questionIdMap, $optionIdMaps) as $newQuestion) {
+				$this->questionMapper->update($newQuestion);
+			}
+
 			$this->formMapper->update($form);
+			$this->auditLogger->log(Operation::FormCreated, 'Form %s was created by "%s" as a copy of form %s', [
+				'formId' => $form->getId(),
+				'ownerId' => $form->getOwnerId(),
+				'sourceFormId' => $oldForm->getId(),
+			]);
 		}
 
 		return new DataResponse($this->formsService->getForm($form), Http::STATUS_CREATED);
+	}
+
+	private function setDefaults(array $formData): array {
+		// Remove unused data
+		unset($formData['id']);
+		unset($formData['created']);
+		unset($formData['lastUpdated']);
+		unset($formData['state']);
+		unset($formData['fileId']);
+		unset($formData['fileFormat']);
+		unset($formData['lockedBy']);
+		unset($formData['lockedUntil']);
+		unset($formData['confirmationEmailQuestionId']);
+		$formData['ownerId'] = $this->currentUser->getUID();
+		$formData['hash'] = $this->formsService->generateFormHash();
+
+		$formData['access'] = [
+			'permitAllUsers' => false,
+			'showToAllUsers' => false,
+		];
+		$formData['submitMultiple'] = false;
+		$formData['allowEditSubmissions'] = false;
+		$formData['showExpiration'] = false;
+		$formData['expires'] = 0;
+		$formData['opens'] = 0;
+		$formData['isAnonymous'] = false;
+		return $formData;
 	}
 
 	/**
 	 * Read all information to edit a Form (form, questions, options, except submissions/answers)
 	 *
 	 * @param int $formId Id of the form
-	 * @return DataResponse<Http::STATUS_OK, FormsForm, array{}>
+	 * @param ?bool $export if the form should get exported
+	 * @return DataResponse<Http::STATUS_OK, FormsForm, array{}>|DataDownloadResponse<Http::STATUS_OK, 'application/json', array{}>
 	 * @throws OCSBadRequestException Could not find form
 	 * @throws OCSForbiddenException User has no permissions to get this form
 	 *
@@ -261,8 +421,41 @@ class ApiController extends OCSController {
 	#[NoAdminRequired()]
 	#[BruteForceProtection(action: 'form')]
 	#[ApiRoute(verb: 'GET', url: '/api/v3/forms/{formId}')]
-	public function getForm(int $formId): DataResponse {
+	public function getForm(int $formId, ?bool $export = false): DataResponse|DataDownloadResponse {
 		$form = $this->formsService->getFormIfAllowed($formId, Constants::PERMISSION_SUBMIT);
+
+		if ($export) {
+			$formData = $this->formsService->getPublicForm($form);
+			unset($formData['hash']);
+			unset($formData['created']);
+			unset($formData['lastUpdated']);
+			unset($formData['lockedBy']);
+			unset($formData['lockedUntil']);
+			unset($formData['permissions']);
+			unset($formData['canSubmit']);
+			unset($formData['isMaxSubmissionsReached']);
+			unset($formData['submissionCount']);
+			unset($formData['filePath']);
+			unset($formData['state']);
+			unset($formData['id']);
+
+			$formData['questions'] = array_map(static function (array $question): array {
+				unset($question['formId'], $question['accept']);
+				$question['options'] = array_map(static function (array $option): array {
+					unset($option['questionId']);
+					return $option;
+				}, $question['options']);
+				return $question;
+			}, $formData['questions']);
+
+			$exportFile = ['form' => $formData, 'appVersion' => $this->appManager->getAppVersion('forms')];
+			// TRANSLATORS File name of an exported form without a title, as shown in the navigation
+			$title = (string)$form->getTitle() !== '' ? $form->getTitle() : $this->l10n->t('New form');
+			$fileName = $this->filePathHelper->normalizeFileName($title . '.json');
+
+			return new DataDownloadResponse(
+				json_encode($exportFile, JSON_THROW_ON_ERROR), $fileName, 'application/json');
+		}
 
 		return new DataResponse($this->formsService->getForm($form));
 	}
@@ -273,6 +466,7 @@ class ApiController extends OCSController {
 	 * @param int $formId FormId of form to update
 	 * @param array<string, mixed> $keyValuePairs Array of key=>value pairs to update.
 	 * @return DataResponse<Http::STATUS_OK, int|string, array{}>
+	 * @throws OCSBadRequestException Invalid opening or expiration date, or opening date not before expiration date
 	 * @throws OCSBadRequestException Could not find new form owner
 	 * @throws OCSForbiddenException Empty keyValuePairs provided
 	 * @throws OCSForbiddenException Not allowed to update id, hash, created, fileId or lastUpdated. OwnerId only allowed if no other key provided.
@@ -327,11 +521,19 @@ class ApiController extends OCSController {
 		// Do not allow changing showToAllUsers or permitAllUsers if disabled
 		$this->checkAccessUpdate($keyValuePairs);
 
+		$this->checkDatesUpdate($form, $keyValuePairs);
+
+		$previousAccess = $form->getAccess();
+		$previousState = $form->getState();
+		$previousSettings = $this->getResponseSettings($form);
+
 		// Process file linking
+		$fileLinked = false;
 		if (isset($keyValuePairs['path']) && isset($keyValuePairs['fileFormat'])) {
 			$file = $this->submissionService->writeFileToCloud($form, $keyValuePairs['path'], $keyValuePairs['fileFormat']);
 			$form->setFileId($file->getId());
 			$form->setFileFormat($keyValuePairs['fileFormat']);
+			$fileLinked = true;
 		}
 
 		// Process file unlinking
@@ -361,13 +563,20 @@ class ApiController extends OCSController {
 		}
 
 		// Create FormEntity with given Params & Id.
+		$titleChanged = array_key_exists('title', $keyValuePairs);
 		foreach ($keyValuePairs as $key => $value) {
 			$method = 'set' . ucfirst($key);
 			$form->$method($value);
 		}
 
+		if ($titleChanged) {
+			$this->formsService->syncFormUploadFolderName($form);
+		}
+
 		// Update changed Columns in Db.
 		$this->formMapper->update($form);
+
+		$this->logFormUpdate($form, $previousAccess, $previousState, $previousSettings, $fileLinked);
 
 		return new DataResponse($form->getId());
 	}
@@ -393,6 +602,10 @@ class ApiController extends OCSController {
 
 		$form = $this->formsService->getFormIfAllowed($formId);
 		$this->formMapper->deleteForm($form);
+		$this->auditLogger->log(Operation::FormDeleted, 'Form %s of "%s" was deleted', [
+			'formId' => $form->getId(),
+			'ownerId' => $form->getOwnerId(),
+		]);
 
 		return new DataResponse($formId);
 	}
@@ -403,6 +616,7 @@ class ApiController extends OCSController {
 	 *
 	 * @param int $formId the form id
 	 * @return DataResponse<Http::STATUS_OK, list<FormsQuestion>, array{}>
+	 * @throws OCSForbiddenException Form is not yet open
 	 * @throws OCSForbiddenException User has no permissions to get this form
 	 * @throws OCSNotFoundException Could not find form
 	 *
@@ -424,6 +638,11 @@ class ApiController extends OCSController {
 			throw new OCSForbiddenException('User has no permissions to get this form');
 		}
 
+		if (!$this->formsService->canSeeQuestions($form)) {
+			$this->logger->debug('Form is not yet open');
+			throw new OCSForbiddenException('This form is not yet open');
+		}
+
 		$questionData = $this->formsService->getQuestions($formId);
 		$questionData = array_map(static function (array $question) {
 			if (empty($question['extraSettings'])) {
@@ -442,7 +661,9 @@ class ApiController extends OCSController {
 	 * @param int $questionId QuestionId
 	 * @return DataResponse<Http::STATUS_OK, FormsQuestion, array{}>
 	 * @throws OCSBadRequestException Question doesn\'t belong to given Form
+	 * @throws OCSForbiddenException Form is not yet open
 	 * @throws OCSForbiddenException User has no permissions to get this form
+	 * @throws OCSNotFoundException Question doesn\'t exist
 	 * @throws OCSNotFoundException Could not find form
 	 *
 	 * 200: the requested question
@@ -461,6 +682,11 @@ class ApiController extends OCSController {
 		if (!$this->formsService->hasUserAccess($form)) {
 			$this->logger->debug('User has no permissions to get this form');
 			throw new OCSForbiddenException('User has no permissions to get this form');
+		}
+
+		if (!$this->formsService->canSeeQuestions($form)) {
+			$this->logger->debug('Form is not yet open');
+			throw new OCSForbiddenException('This form is not yet open');
 		}
 
 		$question = $this->formsService->getQuestion($questionId);
@@ -482,14 +708,17 @@ class ApiController extends OCSController {
 	/**
 	 * Add a new question
 	 *
+	 * A clone loses its jumps to itself or to an earlier question, and the header `X-Forms-Adjusted` then holds `removed-jumps` with its id
+	 *
 	 * @param int $formId the form id
 	 * @param FormsQuestionType $type the new question type
-	 * @param FormsQuestionGridCellType $subtype the new question subtype
+	 * @param FormsQuestionSubtype $subtype the new question subtype
 	 * @param string $text the new question title
 	 * @param ?int $fromId (optional) id of the question that should be cloned
 	 * @param ?int $position (optional) the position of the new question
-	 * @return DataResponse<Http::STATUS_CREATED, FormsQuestion, array{}>
+	 * @return DataResponse<Http::STATUS_CREATED, FormsQuestion, array{X-Forms-Adjusted?: string, Access-Control-Expose-Headers?: string}>
 	 * @throws OCSBadRequestException Invalid type
+	 * @throws OCSBadRequestException Invalid subtype
 	 * @throws OCSBadRequestException Datetime question type no longer supported
 	 * @throws OCSForbiddenException User has no permissions to get this form
 	 * @throws OCSForbiddenException This form is archived and can not be modified
@@ -511,6 +740,7 @@ class ApiController extends OCSController {
 			throw new OCSForbiddenException('This form is archived and can not be modified');
 		}
 
+		$headers = [];
 		if ($fromId === null) {
 			$this->logger->debug('Adding new question: formId: {formId}, type: {type}, text: {text}', [
 				'formId' => $formId,
@@ -527,6 +757,18 @@ class ApiController extends OCSController {
 			if ($type === 'datetime') {
 				$this->logger->debug('Datetime question type no longer supported');
 				throw new OCSBadRequestException('Datetime question type no longer supported');
+			}
+
+			if ($type === Constants::ANSWER_TYPE_GRID && !$subtype) {
+				throw new OCSBadRequestException('Invalid subtype');
+			}
+
+			$extraSettings = $subtype ? ['questionType' => $subtype] : [];
+			if ($type === Constants::ANSWER_TYPE_LINEARSCALE && $subtype === Constants::ANSWER_LINEARSCALE_TYPE_PROMOTER) {
+				$extraSettings += Constants::LINEARSCALE_PROMOTER_RANGE;
+			}
+			if (!$this->formsService->areExtraSettingsValid($extraSettings, $type)) {
+				throw new OCSBadRequestException('Invalid subtype');
 			}
 
 			// Retrieve all active questions sorted by Order.
@@ -553,7 +795,7 @@ class ApiController extends OCSController {
 			$question->setText($text);
 			$question->setDescription('');
 			$question->setIsRequired(false);
-			$question->setExtraSettings($subtype ? ['questionType' => $subtype] : []);
+			$question->setExtraSettings($extraSettings);
 
 			$question = $this->questionMapper->insert($question);
 
@@ -598,6 +840,7 @@ class ApiController extends OCSController {
 			$response = $newQuestion->read();
 			$response['options'] = [];
 			$response['accept'] = [];
+			$optionIdMap = [];
 
 			foreach ($sourceOptions as $sourceOption) {
 				$optionData = $sourceOption->read();
@@ -606,8 +849,23 @@ class ApiController extends OCSController {
 				$optionData['questionId'] = $newQuestion->getId();
 				$newOption = Option::fromParams($optionData);
 				$insertedOption = $this->optionMapper->insert($newOption);
+				$optionIdMap[$sourceOption->getId()] = $insertedOption->getId();
 
 				$response['options'][] = $insertedOption->read();
+			}
+
+			$extraSettings = $newQuestion->getExtraSettings();
+			if (array_key_exists('goTo', $extraSettings) || array_key_exists('next', $extraSettings)) {
+				$newQuestion->setExtraSettings(JumpHelper::mapJumps($extraSettings, null, $optionIdMap));
+				$formQuestions = [...$allQuestions, $newQuestion];
+				usort($formQuestions, static fn (Question $a, Question $b): int => $a->getOrder() <=> $b->getOrder());
+				if (in_array($newQuestion, JumpHelper::removeBackwardJumps($formQuestions), true)) {
+					$headers = self::getRemovedJumpsHeaders([$newQuestion->getId()]);
+				}
+				if ($newQuestion->getExtraSettings() !== $extraSettings) {
+					$this->questionMapper->update($newQuestion);
+					$response['extraSettings'] = $newQuestion->getExtraSettings();
+				}
 			}
 		}
 
@@ -617,21 +875,25 @@ class ApiController extends OCSController {
 			$response['extraSettings'] = new \stdClass();
 		}
 
-		return new DataResponse($response, Http::STATUS_CREATED);
+		return new DataResponse($response, Http::STATUS_CREATED, $headers);
 	}
 
 	/**
 	 * Writes the given key-value pairs into Database
 	 * Key `order` should only be changed by reorderQuestions() and is not allowed here
 	 *
+	 * Jumps to the question itself or to an earlier question are removed before saving, and the header `X-Forms-Adjusted` then holds `removed-jumps` with the id of the question.
+	 * Jumps for options that are not options of the question are removed as well, with the same header. Jumps to questions of other forms are rejected as invalid `extraSettings`.
+	 *
 	 * @param int $formId the form id
 	 * @param int $questionId id of question to update
 	 * @param array<string, mixed> $keyValuePairs Array of key=>value pairs to update.
-	 * @return DataResponse<Http::STATUS_OK, int, array{}>
+	 * @return DataResponse<Http::STATUS_OK, int, array{X-Forms-Adjusted?: string, Access-Control-Expose-Headers?: string}>
 	 * @throws OCSBadRequestException Question doesn\'t belong to given Form
 	 * @throws OCSBadRequestException Invalid extraSettings, will not update.
 	 * @throws OCSForbiddenException Empty keyValuePairs, will not update
-	 * @throws OCSForbiddenException Not allowed to update `id` or `formId`
+	 * @throws OCSForbiddenException Not allowed to update `id`, `formId` or `type`
+	 * @throws OCSForbiddenException Not allowed to update `extraSettings.questionType`
 	 * @throws OCSForbiddenException Please use reorderQuestions() to change order
 	 * @throws OCSForbiddenException This form is archived and can not be modified
 	 * @throws OCSForbiddenException User has no permissions to get this form
@@ -678,10 +940,10 @@ class ApiController extends OCSController {
 			throw new OCSBadRequestException('Empty keyValuePairs, will not update.');
 		}
 
-		//Don't allow to change id or formId
-		if (array_key_exists('id', $keyValuePairs) || array_key_exists('formId', $keyValuePairs)) {
-			$this->logger->debug('Not allowed to update \'id\' or \'formId\'');
-			throw new OCSForbiddenException('Not allowed to update \'id\' or \'formId\'');
+		// Don't allow to change id, formId, or type
+		if (array_key_exists('id', $keyValuePairs) || array_key_exists('formId', $keyValuePairs) || array_key_exists('type', $keyValuePairs)) {
+			$this->logger->debug('Not allowed to update \'id\', \'formId\' or \'type\'');
+			throw new OCSForbiddenException('Not allowed to update \'id\', \'formId\' or \'type\'');
 		}
 
 		// Don't allow to reorder here
@@ -690,8 +952,31 @@ class ApiController extends OCSController {
 			throw new OCSForbiddenException('Please use reorderQuestions() to change order');
 		}
 
+		if (array_key_exists('extraSettings', $keyValuePairs)
+			&& ($keyValuePairs['extraSettings']['questionType'] ?? null) !== ($question->getExtraSettings()['questionType'] ?? null)) {
+			$this->logger->debug('Not allowed to update \'extraSettings.questionType\'');
+			throw new OCSForbiddenException('Not allowed to update \'extraSettings.questionType\'');
+		}
+
 		if (array_key_exists('extraSettings', $keyValuePairs) && !$this->formsService->areExtraSettingsValid($keyValuePairs['extraSettings'], $question->getType())) {
 			throw new OCSBadRequestException('Invalid extraSettings, will not update.');
+		}
+
+		$removedJumps = false;
+		if (is_array($keyValuePairs['extraSettings'] ?? null)
+			&& (array_key_exists('goTo', $keyValuePairs['extraSettings']) || array_key_exists('next', $keyValuePairs['extraSettings']))) {
+			$allQuestions = $this->questionMapper->findByForm($formId, true);
+			if (!$this->formsService->areJumpsOfForm($keyValuePairs['extraSettings'], $allQuestions)) {
+				throw new OCSBadRequestException('Invalid extraSettings, will not update.');
+			}
+			$updatedQuestion = clone $question;
+			$updatedQuestion->setExtraSettings($keyValuePairs['extraSettings']);
+			$removedJumps = $this->formsService->removeJumpsOfMissingOptions($updatedQuestion);
+			$formQuestions = array_values(array_map(static fn (Question $formQuestion): Question => $formQuestion->getId() === $questionId ? $updatedQuestion : $formQuestion, array_filter($allQuestions, static fn (Question $formQuestion): bool => $formQuestion->getOrder() !== 0)));
+			if (in_array($updatedQuestion, JumpHelper::removeBackwardJumps($formQuestions), true)) {
+				$removedJumps = true;
+			}
+			$keyValuePairs['extraSettings'] = $updatedQuestion->getExtraSettings();
 		}
 
 		if ($form->getConfirmationEmailQuestionId() === $question->getId()
@@ -707,7 +992,7 @@ class ApiController extends OCSController {
 		$this->questionMapper->update($question);
 		$this->formMapper->update($form);
 
-		return new DataResponse($question->getId());
+		return new DataResponse($question->getId(), Http::STATUS_OK, $removedJumps ? self::getRemovedJumpsHeaders([$questionId]) : []);
 	}
 
 	/**
@@ -789,19 +1074,20 @@ class ApiController extends OCSController {
 	/**
 	 * Updates the Order of all Questions of a Form
 	 *
+	 * Jumps that would go to the question itself or to an earlier question are removed: the new extra settings of these questions are returned, and the header `X-Forms-Adjusted` holds `removed-jumps` with their ids, or alone for more than 100 questions
+	 *
 	 * @param int $formId Id of the form to reorder
 	 * @param list<int> $newOrder Array of Question-Ids in new order.
-	 * @return DataResponse<Http::STATUS_OK, array<string, FormsOrder>, array{}>
+	 * @return DataResponse<Http::STATUS_OK, array<string, FormsQuestionOrder>, array{X-Forms-Adjusted?: string, Access-Control-Expose-Headers?: string}>
 	 * @throws OCSBadRequestException The given array contains duplicates
 	 * @throws OCSBadRequestException The length of the given array does not match the number of stored questions
 	 * @throws OCSBadRequestException Question doesn't belong to given Form
-	 * @throws OCSBadRequestException One question has already been marked as deleted
 	 * @throws OCSForbiddenException This form is archived and can not be modified
 	 * @throws OCSForbiddenException User has no permissions to get this form
 	 * @throws OCSNotFoundException Could not find form
 	 * @throws OCSNotFoundException Could not find question
 	 *
-	 * 200: the question ids of the given form in the new order
+	 * 200: the question ids of the given form in the new order, with the new extra settings of the questions whose jumps were removed
 	 */
 	#[CORS()]
 	#[NoAdminRequired()]
@@ -856,21 +1142,15 @@ class ApiController extends OCSController {
 				throw new OCSBadRequestException('Question doesn\'t belong to given Form');
 			}
 
-			// Abort if a question is already marked as deleted (order==0)
-			$oldOrder = $questions[$arrayKey]->getOrder();
-			if ($oldOrder === 0) {
-				$this->logger->debug('This question has already been marked as deleted: Id: {questionId}', [
-					'questionId' => $questions[$arrayKey]->getId()
-				]);
-				throw new OCSBadRequestException('One question has already been marked as deleted');
-			}
-
 			// Only set order, if it changed.
+			$oldOrder = $questions[$arrayKey]->getOrder();
 			if ($oldOrder !== $arrayKey + 1) {
 				// Set Order. ArrayKey counts from zero, order counts from 1.
 				$questions[$arrayKey]->setOrder($arrayKey + 1);
 			}
 		}
+
+		$changedQuestions = JumpHelper::removeBackwardJumps($questions);
 
 		// Write to Database
 		foreach ($questions as $question) {
@@ -879,11 +1159,14 @@ class ApiController extends OCSController {
 			$response[(string)$question->getId()] = [
 				'order' => $question->getOrder()
 			];
+			if (in_array($question, $changedQuestions, true)) {
+				$response[(string)$question->getId()]['extraSettings'] = $question->getExtraSettings() ?: new \stdClass();
+			}
 		}
 
 		$this->formMapper->update($form);
 
-		return new DataResponse($response);
+		return new DataResponse($response, Http::STATUS_OK, self::getRemovedJumpsHeaders(array_map(static fn (Question $question): int => $question->getId(), $changedQuestions)));
 	}
 
 	// Options
@@ -897,6 +1180,8 @@ class ApiController extends OCSController {
 	 * @param string|null $optionType the new option type (e.g. 'row'), defaults to 'choice'
 	 * @return DataResponse<Http::STATUS_CREATED, list<FormsOption>, array{}> Returns a DataResponse containing the added options
 	 * @throws OCSBadRequestException This question is not part ot the given form
+	 * @throws OCSBadRequestException This question type takes no options
+	 * @throws OCSBadRequestException Invalid option type for this question
 	 * @throws OCSForbiddenException This form is archived and can not be modified
 	 * @throws OCSForbiddenException Current user has no permission to edit
 	 * @throws OCSNotFoundException Could not find form
@@ -936,6 +1221,18 @@ class ApiController extends OCSController {
 				'questionId' => $questionId
 			]);
 			throw new OCSBadRequestException('This question is not part ot the given form');
+		}
+
+		$allowedOptionTypes = Constants::OPTION_TYPES_PER_ANSWER_TYPE[$question->getType()] ?? [];
+		if ($allowedOptionTypes === []) {
+			$this->logger->debug('This question type takes no options');
+			throw new OCSBadRequestException('This question type takes no options');
+		}
+
+		$optionType ??= Constants::OPTION_TYPE_CHOICE;
+		if (!in_array($optionType, $allowedOptionTypes, true)) {
+			$this->logger->debug('Invalid option type for this question');
+			throw new OCSBadRequestException('Invalid option type for this question');
 		}
 
 		// Retrieve all options sorted by 'order'. Takes the order of the last array-element and adds one.
@@ -1049,10 +1346,12 @@ class ApiController extends OCSController {
 	/**
 	 * Delete an option
 	 *
+	 * The jumps of the question for this option are removed as well, and the header `X-Forms-Adjusted` then holds `removed-jumps` with the id of the question.
+	 *
 	 * @param int $formId id of form
 	 * @param int $questionId id of question
 	 * @param int $optionId id of option to update
-	 * @return DataResponse<Http::STATUS_OK, int, array{}> Returns the id of the deleted option
+	 * @return DataResponse<Http::STATUS_OK, int, array{X-Forms-Adjusted?: string, Access-Control-Expose-Headers?: string}> Returns the id of the deleted option
 	 * @throws OCSBadRequestException The given option id doesn't match the question or form
 	 * @throws OCSForbiddenException This form is archived and can not be modified
 	 * @throws OCSForbiddenException Current user has no permission to edit
@@ -1083,7 +1382,7 @@ class ApiController extends OCSController {
 			$question = $this->questionMapper->findById($questionId);
 		} catch (IMapperException) {
 			$this->logger->debug('Could not find option or question');
-			throw new OCSBadRequestException('Could not find option or question');
+			throw new OCSNotFoundException('Could not find option or question');
 		}
 
 		if ($option->getQuestionId() !== $questionId || $question->getFormId() !== $formId) {
@@ -1092,6 +1391,12 @@ class ApiController extends OCSController {
 		}
 
 		$this->optionMapper->delete($option);
+
+		$headers = [];
+		if ($this->formsService->removeJumpsOfMissingOptions($question)) {
+			$this->questionMapper->update($question);
+			$headers = self::getRemovedJumpsHeaders([$questionId]);
+		}
 
 		// Reorder the remaining options
 		$options = array_values($this->optionMapper->findByQuestion($questionId));
@@ -1103,7 +1408,7 @@ class ApiController extends OCSController {
 
 		$this->formMapper->update($form);
 
-		return new DataResponse($optionId);
+		return new DataResponse($optionId, Http::STATUS_OK, $headers);
 	}
 
 	/**
@@ -1243,6 +1548,10 @@ class ApiController extends OCSController {
 
 			$submissionsData = $this->submissionService->getSubmissionsData($form, $fileFormat);
 			$fileName = $this->formsService->getFileName($form, $fileFormat);
+			$this->auditLogger->log(Operation::ResultsDownloaded, 'Results of form %s were downloaded as %s', [
+				'formId' => $form->getId(),
+				'fileFormat' => $fileFormat,
+			]);
 
 			return new DataDownloadResponse($submissionsData, $fileName, Constants::SUPPORTED_EXPORT_FORMATS[$fileFormat]);
 		}
@@ -1270,7 +1579,7 @@ class ApiController extends OCSController {
 		$submissions = array_map(function (array $submission) use ($questions) {
 			if (!empty($submission['answers'])) {
 				$submission['answers'] = array_map(function (array $answer) use ($questions) {
-					$name = $questions[$answer['questionId']]['name'];
+					$name = $questions[$answer['questionId']]['name'] ?? null;
 					if ($name) {
 						$answer['questionName'] = $name;
 					}
@@ -1283,14 +1592,8 @@ class ApiController extends OCSController {
 				// TRANSLATORS On Results when listing the single Responses to the form, this text is shown as heading of the Response.
 				$submission['userDisplayName'] = $this->l10n->t('Anonymous response');
 			} else {
-				$userEntity = $this->userManager->get($submission['userId']);
-
-				if ($userEntity instanceof IUser) {
-					$submission['userDisplayName'] = $userEntity->getDisplayName();
-				} else {
-					// Fallback, should not occur regularly.
-					$submission['userDisplayName'] = $submission['userId'];
-				}
+				// Fallback to the userId, should not occur regularly.
+				$submission['userDisplayName'] = $this->userManager->getDisplayName($submission['userId']) ?? $submission['userId'];
 			}
 			return $submission;
 		}, $submissions);
@@ -1352,14 +1655,8 @@ class ApiController extends OCSController {
 			// TRANSLATORS On Results when listing the single Responses to the form, this text is shown as heading of the Response.
 			$submission['userDisplayName'] = $this->l10n->t('Anonymous response');
 		} else {
-			$userEntity = $this->userManager->get($submission['userId']);
-
-			if ($userEntity instanceof IUser) {
-				$submission['userDisplayName'] = $userEntity->getDisplayName();
-			} else {
-				// Fallback, should not occur regularly.
-				$submission['userDisplayName'] = $submission['userId'];
-			}
+			// Fallback to the userId, should not occur regularly.
+			$submission['userDisplayName'] = $this->userManager->getDisplayName($submission['userId']) ?? $submission['userId'];
 		}
 
 		return new DataResponse($submission);
@@ -1393,6 +1690,11 @@ class ApiController extends OCSController {
 		// Delete all submissions (incl. Answers)
 		$this->submissionMapper->deleteByForm($formId);
 		$this->formMapper->update($form);
+		$this->auditLogger->log(Operation::SubmissionsDeletedAll, 'All submissions of form %s were deleted', [
+			'formId' => $form->getId(),
+		]);
+
+		$this->queueLinkedFileSync($form);
 
 		return new DataResponse($formId);
 	}
@@ -1407,6 +1709,7 @@ class ApiController extends OCSController {
 	 * @throws OCSBadRequestException At least one submitted answer is not valid
 	 * @throws OCSForbiddenException Already submitted
 	 * @throws OCSForbiddenException Not allowed to access this form
+	 * @throws OCSForbiddenException This form is not yet taking answers
 	 * @throws OCSForbiddenException This form is no longer taking answers
 	 * @throws OCSForbiddenException This form is not owned by the current user and user has no `results_delete` permission
 	 * @throws OCSNotFoundException Could not find form
@@ -1417,6 +1720,8 @@ class ApiController extends OCSController {
 	#[NoAdminRequired()]
 	#[NoCSRFRequired()]
 	#[PublicPage()]
+	#[UserRateLimit(limit: 10, period: 60)]
+	#[AnonRateLimit(limit: 60, period: 60)]
 	#[ApiRoute(verb: 'POST', url: '/api/v3/forms/{formId}/submissions')]
 	public function newSubmission(int $formId, array $answers, string $shareHash = ''): DataResponse {
 		$this->logger->debug('Inserting submission: formId: {formId}, answers: {answers}, shareHash: {shareHash}', [
@@ -1430,7 +1735,7 @@ class ApiController extends OCSController {
 		$questions = $this->formsService->getQuestions($formId);
 		try {
 			// Is the submission valid
-			$this->submissionService->validateSubmission($questions, $answers, $form->getOwnerId(), $formId);
+			$answers = $this->submissionService->validateSubmission($questions, $answers, $form->getOwnerId(), $formId);
 		} catch (\InvalidArgumentException $e) {
 			throw new OCSBadRequestException($e->getMessage());
 		}
@@ -1486,9 +1791,7 @@ class ApiController extends OCSController {
 		//Create Activity
 		$this->formsService->notifyNewSubmission($form, $submission);
 
-		if ($form->getFileId() !== null) {
-			$this->jobList->add(SyncSubmissionsWithLinkedFileJob::class, ['form_id' => $form->getId()]);
-		}
+		$this->queueLinkedFileSync($form);
 
 		return new DataResponse(null, Http::STATUS_CREATED);
 	}
@@ -1501,6 +1804,7 @@ class ApiController extends OCSController {
 	 * @param array<string, list<string>> $answers [question_id => arrayOfString]
 	 * @return DataResponse<Http::STATUS_OK, int, array{}>
 	 * @throws OCSBadRequestException Can only update submission if allowEditSubmissions is set and the answers are valid
+	 * @throws OCSForbiddenException This form is not yet taking answers
 	 * @throws OCSForbiddenException Can only update your own submission
 	 *
 	 * 200: the id of the updated submission
@@ -1509,6 +1813,8 @@ class ApiController extends OCSController {
 	#[NoAdminRequired()]
 	#[NoCSRFRequired()]
 	#[PublicPage()]
+	#[UserRateLimit(limit: 10, period: 60)]
+	#[AnonRateLimit(limit: 60, period: 60)]
 	#[ApiRoute(verb: 'PUT', url: '/api/v3/forms/{formId}/submissions/{submissionId}')]
 	public function updateSubmission(int $formId, int $submissionId, array $answers): DataResponse {
 		$this->logger->debug('Updating submission: formId: {formId}, answers: {answers}', [
@@ -1526,12 +1832,11 @@ class ApiController extends OCSController {
 		$questions = $this->formsService->getQuestions($formId);
 		try {
 			// Is the submission valid
-			$this->submissionService->validateSubmission($questions, $answers, $form->getOwnerId(), $formId);
+			$answers = $this->submissionService->validateSubmission($questions, $answers, $form->getOwnerId(), $formId);
 		} catch (\InvalidArgumentException $e) {
 			throw new OCSBadRequestException($e->getMessage());
 		}
 
-		// get existing submission of this user
 		try {
 			$submission = $this->submissionMapper->findById($submissionId);
 		} catch (DoesNotExistException) {
@@ -1540,6 +1845,13 @@ class ApiController extends OCSController {
 
 		if ($formId !== $submission->getFormId()) {
 			throw new OCSBadRequestException('Submission doesn\'t belong to given form');
+		}
+
+		if (
+			!in_array(Constants::PERMISSION_RESULTS_DELETE, $this->formsService->getPermissions($form))
+			&& $this->currentUser->getUID() !== $submission->getUserId()
+		) {
+			throw new OCSForbiddenException('You can only update your own submission!');
 		}
 
 		$submission->setTimestamp(time());
@@ -1561,8 +1873,18 @@ class ApiController extends OCSController {
 			$this->storeAnswersForQuestion($form, $submission->getId(), $question, $answerArray);
 		}
 
+		$this->auditLogger->log(Operation::SubmissionUpdated, 'Submission %s of form %s by "%s" was updated', [
+			'submissionId' => $submissionId,
+			'formId' => $form->getId(),
+			'submissionUserId' => $submission->getUserId(),
+		]);
+
+		$this->formMapper->update($form);
+
 		//Create Activity
 		$this->formsService->notifyNewSubmission($form, $submission);
+
+		$this->queueLinkedFileSync($form);
 
 		return new DataResponse($submissionId);
 	}
@@ -1611,6 +1933,13 @@ class ApiController extends OCSController {
 		// Delete submission (incl. Answers)
 		$this->submissionMapper->deleteById($form, $submissionId);
 		$this->formMapper->update($form);
+		$this->auditLogger->log(Operation::SubmissionDeleted, 'Submission %s of form %s by "%s" was deleted', [
+			'submissionId' => $submissionId,
+			'formId' => $form->getId(),
+			'submissionUserId' => $submission->getUserId(),
+		]);
+
+		$this->queueLinkedFileSync($form);
 
 		return new DataResponse($submissionId);
 	}
@@ -1642,6 +1971,12 @@ class ApiController extends OCSController {
 		}
 
 		$file = $this->submissionService->writeFileToCloud($form, $path, $fileFormat);
+		$this->auditLogger->log(Operation::ResultsExported, 'Results of form %s were exported to file %s', [
+			'formId' => $form->getId(),
+			'fileId' => $file->getId(),
+			'fileName' => $file->getName(),
+			'fileFormat' => $fileFormat,
+		]);
 
 		return new DataResponse($file->getName());
 	}
@@ -1655,10 +1990,12 @@ class ApiController extends OCSController {
 	 * @return DataResponse<Http::STATUS_OK, list<FormsUploadedFile>, array{}>
 	 * @throws OCSBadRequestException No files provided
 	 * @throws OCSBadRequestException Question doesn't belong to the given form
+	 * @throws OCSBadRequestException Wrong question type
 	 * @throws OCSBadRequestException Invalid file provided
 	 * @throws OCSBadRequestException Failed to upload the file
 	 * @throws OCSBadRequestException File size exceeds the maximum allowed size
 	 * @throws OCSBadRequestException File type is not allowed
+	 * @throws OCSForbiddenException This form is not yet taking answers
 	 * @throws OCSForbiddenException Already submitted
 	 * @throws OCSNotFoundException Could not find question
 	 *
@@ -1668,6 +2005,8 @@ class ApiController extends OCSController {
 	#[PublicPage()]
 	#[NoAdminRequired()]
 	#[BruteForceProtection(action: 'form')]
+	#[UserRateLimit(limit: 30, period: 60)]
+	#[AnonRateLimit(limit: 180, period: 60)]
 	#[ApiRoute(verb: 'POST', url: '/api/v3/forms/{formId}/submissions/files/{questionId}')]
 	public function uploadFiles(int $formId, int $questionId, string $shareHash = ''): DataResponse {
 		$this->logger->debug('Uploading files for formId: {formId}, questionId: {questionId}', [
@@ -1704,6 +2043,11 @@ class ApiController extends OCSController {
 		if ($formId !== $question->getFormId()) {
 			$this->logger->debug('Question doesn\'t belong to the given form');
 			throw new OCSBadRequestException('Question doesn\'t belong to the given form');
+		}
+
+		if ($question->getType() !== Constants::ANSWER_TYPE_FILE) {
+			$this->logger->debug('Question {questionId} is no file question', ['questionId' => $questionId]);
+			throw new OCSBadRequestException('Wrong question type');
 		}
 
 		$path = $this->formsService->getTemporaryUploadedFilePath($form, $question);
@@ -1798,6 +2142,24 @@ class ApiController extends OCSController {
 	// private functions
 
 	/**
+	 * The response headers reporting what the server changed beyond the request, readable by cross-origin clients as well:
+	 * `X-Forms-Adjusted` is a structured field dictionary (RFC 8941), here with `removed-jumps` listing the questions whose jumps were removed,
+	 * or with `removed-jumps` alone, a boolean, when they are more than 100
+	 *
+	 * @param list<int> $questionIds the ids of the questions whose jumps were removed
+	 * @return array{X-Forms-Adjusted?: string, Access-Control-Expose-Headers?: string} no headers when nothing was adjusted
+	 */
+	private static function getRemovedJumpsHeaders(array $questionIds): array {
+		if ($questionIds === []) {
+			return [];
+		}
+		return [
+			'X-Forms-Adjusted' => count($questionIds) > 100 ? 'removed-jumps' : 'removed-jumps=(' . implode(' ', $questionIds) . ')',
+			'Access-Control-Expose-Headers' => 'X-Forms-Adjusted',
+		];
+	}
+
+	/**
 	 * Insert answers for a question
 	 *
 	 * @param Form $form
@@ -1835,8 +2197,8 @@ class ApiController extends OCSController {
 				$optionIndex = array_search($answer, array_column($question['options'], 'id'));
 				if ($optionIndex !== false) {
 					$answerText = $question['options'][$optionIndex]['text'];
-				} elseif (!empty($question['extraSettings']['allowOtherAnswer']) && str_starts_with($answer, Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX)) {
-					$answerText = str_replace(Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX, '', $answer);
+				} elseif (SubmissionService::isOtherAnswer($question, $answer)) {
+					$answerText = substr($answer, strlen(Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX));
 				}
 			} elseif ($question['type'] === Constants::ANSWER_TYPE_FILE) {
 				$uploadedFile = $this->uploadedFileMapper->getForSubmission(
@@ -1878,6 +2240,16 @@ class ApiController extends OCSController {
 	}
 
 	/**
+	 * Schedule a background job to re-export submissions into the linked file,
+	 * if the form is linked to one.
+	 */
+	private function queueLinkedFileSync(Form $form): void {
+		if ($form->getFileId() !== null) {
+			$this->jobList->add(SyncSubmissionsWithLinkedFileJob::class, ['form_id' => $form->getId()]);
+		}
+	}
+
+	/**
 	 * Throws if forbidden keys are present in update
 	 */
 	private function checkForbiddenKeys(array $keyValuePairs): void {
@@ -1889,6 +2261,41 @@ class ApiController extends OCSController {
 				$this->logger->info("Not allowed to update {$key}");
 				throw new OCSForbiddenException("Not allowed to update {$key}");
 			}
+		}
+	}
+
+	/**
+	 * Throws if the opening or expiration date is not a timestamp or the form would not open before it expires.
+	 * Numeric strings are converted to integers.
+	 *
+	 * @param array<string, mixed> $keyValuePairs
+	 */
+	private function checkDatesUpdate(Form $form, array &$keyValuePairs): void {
+		if (!array_key_exists('opens', $keyValuePairs) && !array_key_exists('expires', $keyValuePairs)) {
+			return;
+		}
+
+		foreach (['opens' => 'opening', 'expires' => 'expiration'] as $key => $name) {
+			if (!array_key_exists($key, $keyValuePairs)) {
+				continue;
+			}
+
+			$value = $keyValuePairs[$key];
+			if (is_string($value) && ctype_digit($value)) {
+				$value = (int)$value;
+			}
+			if (!is_int($value) || $value < 0) {
+				$this->logger->info("Invalid {$name} date");
+				throw new OCSBadRequestException("Invalid {$name} date");
+			}
+			$keyValuePairs[$key] = $value;
+		}
+
+		$opens = $keyValuePairs['opens'] ?? (int)$form->getOpens();
+		$expires = $keyValuePairs['expires'] ?? (int)$form->getExpires();
+		if (!FormsService::areFormDatesValid($opens, $expires)) {
+			$this->logger->info('Opening date must be before expiration date');
+			throw new OCSBadRequestException('Opening date must be before expiration date');
 		}
 	}
 
@@ -2021,11 +2428,78 @@ class ApiController extends OCSController {
 			$this->logger->debug('Could not find new form owner');
 			throw new OCSBadRequestException('Could not find new form owner');
 		}
+		$previousOwnerId = $form->getOwnerId();
 		$form->setOwnerId($keyValuePairs['ownerId']);
 		$form->setLockedBy(null);
 		$form->setLockedUntil(null);
 		$this->formMapper->update($form);
+		$this->auditLogger->log(Operation::FormOwnerTransferred, 'Ownership of form %s was transferred from "%s" to "%s"', [
+			'formId' => $form->getId(),
+			'oldOwnerId' => $previousOwnerId,
+			'newOwnerId' => $form->getOwnerId(),
+		]);
 		return new DataResponse($form->getOwnerId());
+	}
+
+	/**
+	 * Settings that decide how responses are collected and handled
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function getResponseSettings(Form $form): array {
+		return [
+			'isAnonymous' => $form->getIsAnonymous(),
+			'submitMultiple' => $form->getSubmitMultiple(),
+			'allowEditSubmissions' => $form->getAllowEditSubmissions(),
+			'expires' => $form->getExpires(),
+			'opens' => $form->getOpens(),
+			'maxSubmissions' => $form->getMaxSubmissions(),
+		];
+	}
+
+	/**
+	 * Only the names of changed settings are logged, never texts like the title,
+	 * description or confirmation email
+	 *
+	 * @param array<string, mixed> $previousSettings
+	 */
+	private function logFormUpdate(Form $form, array $previousAccess, ?int $previousState, array $previousSettings, bool $fileLinked): void {
+		$access = $form->getAccess();
+		if ($access !== $previousAccess) {
+			$this->auditLogger->log(Operation::FormAccessUpdated, 'Access to form %s was changed', [
+				'formId' => $form->getId(),
+				'permitAllUsers' => $access['permitAllUsers'],
+				'showToAllUsers' => $access['showToAllUsers'],
+			]);
+		}
+
+		if ($form->getState() !== $previousState) {
+			$this->auditLogger->log(Operation::FormStateChanged, 'State of form %s was changed to %s', [
+				'formId' => $form->getId(),
+				'state' => Constants::FORM_STATE_NAMES[$form->getState()] ?? $form->getState(),
+				'previousState' => Constants::FORM_STATE_NAMES[$previousState] ?? $previousState,
+			]);
+		}
+
+		$changedKeys = array_keys(array_filter(
+			$this->getResponseSettings($form),
+			static fn (mixed $value, string $key): bool => $value !== $previousSettings[$key],
+			ARRAY_FILTER_USE_BOTH,
+		));
+		if ($changedKeys !== []) {
+			$this->auditLogger->log(Operation::FormSettingsUpdated, 'Response settings of form %s were changed', [
+				'formId' => $form->getId(),
+				'changedKeys' => $changedKeys,
+			]);
+		}
+
+		if ($fileLinked) {
+			$this->auditLogger->log(Operation::ResultsFileLinked, 'Results of form %s were linked to file %s', [
+				'formId' => $form->getId(),
+				'fileId' => $form->getFileId(),
+				'fileFormat' => $form->getFileFormat(),
+			]);
+		}
 	}
 
 	/**

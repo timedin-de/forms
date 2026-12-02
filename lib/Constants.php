@@ -72,6 +72,15 @@ class Constants {
 	public const FORM_STATE_ARCHIVED = 2;
 
 	/**
+	 * Names of the form states, used in the audit log
+	 */
+	public const FORM_STATE_NAMES = [
+		self::FORM_STATE_ACTIVE => 'active',
+		self::FORM_STATE_CLOSED => 'closed',
+		self::FORM_STATE_ARCHIVED => 'archived',
+	];
+
+	/**
 	 * Access flags of a form
 	 */
 	public const FORM_ACCESS_NOPUBLICSHARE = 0;
@@ -108,6 +117,25 @@ class Constants {
 	public const ANSWER_GRID_TYPE_CHECKBOX = 'checkbox';
 	public const ANSWER_GRID_TYPE_NUMBER = 'number';
 	public const ANSWER_GRID_TYPE_RADIO = 'radio';
+
+	public const ANSWER_LINEARSCALE_TYPE_RATING = 'rating';
+	public const ANSWER_LINEARSCALE_TYPE_PROMOTER = 'promoter';
+
+	// Option types
+	public const OPTION_TYPE_CHOICE = 'choice';
+	public const OPTION_TYPE_ROW = 'row';
+	public const OPTION_TYPE_COLUMN = 'column';
+
+	/**
+	 * The option types each question type takes; question types not listed take no options
+	 */
+	public const OPTION_TYPES_PER_ANSWER_TYPE = [
+		self::ANSWER_TYPE_DROPDOWN => [self::OPTION_TYPE_CHOICE],
+		self::ANSWER_TYPE_MULTIPLE => [self::OPTION_TYPE_CHOICE],
+		self::ANSWER_TYPE_MULTIPLEUNIQUE => [self::OPTION_TYPE_CHOICE],
+		self::ANSWER_TYPE_RANKING => [self::OPTION_TYPE_CHOICE],
+		self::ANSWER_TYPE_GRID => [self::OPTION_TYPE_ROW, self::OPTION_TYPE_COLUMN],
+	];
 
 	// All AnswerTypes
 	public const ANSWER_TYPES = [
@@ -166,6 +194,7 @@ class Constants {
 	public const EXTRA_SETTINGS_DROPDOWN = [
 		'allowOtherAnswer' => ['boolean'],
 		'shuffleOptions' => ['boolean'],
+		'goTo' => ['array'],
 	];
 
 	public const EXTRA_SETTINGS_MULTIPLE = [
@@ -175,9 +204,22 @@ class Constants {
 		'shuffleOptions' => ['boolean'],
 	];
 
+	public const EXTRA_SETTINGS_MULTIPLEUNIQUE = [
+		'allowOtherAnswer' => ['boolean'],
+		'optionsLimitMax' => ['integer'],
+		'optionsLimitMin' => ['integer'],
+		'shuffleOptions' => ['boolean'],
+		'goTo' => ['array'],
+	];
+
 	public const EXTRA_SETTINGS_SHORT = [
 		'validationType' => ['string'],
 		'validationRegex' => ['string'],
+		'next' => ['integer', 'string'],
+	];
+
+	public const EXTRA_SETTINGS_LONG = [
+		'next' => ['integer', 'string'],
 	];
 
 	public const EXTRA_SETTINGS_FILE = [
@@ -185,6 +227,7 @@ class Constants {
 		'allowedFileExtensions' => ['array'],
 		'maxAllowedFilesCount' => ['integer'],
 		'maxFileSize' => ['integer'],
+		'next' => ['integer', 'string'],
 	];
 
 	public const EXTRA_SETTINGS_DATE = [
@@ -212,22 +255,49 @@ class Constants {
 		'optionsHighest' => ['integer', 'NULL'],
 		'optionsLabelLowest' => ['string', 'NULL'],
 		'optionsLabelHighest' => ['string', 'NULL'],
+		'questionType' => ['string'],
+		'ratingIcon' => ['string', 'NULL'],
+	];
+
+	public const RATING_ICONS = [
+		'star',
+		'heart',
+		'thumb',
 	];
 
 	public const EXTRA_SETTINGS_GRID = [
 		'columns' => ['array'],
 		'questionType' => ['string'],
 		'rows' => ['array'],
+		'next' => ['integer', 'string'],
 	];
 
 	public const EXTRA_SETTINGS_RANKING = [
 		'shuffleOptions' => ['boolean'],
+		'next' => ['integer', 'string'],
+	];
+
+	public const EXTRA_SETTINGS_COLOR = [
+		'next' => ['integer', 'string'],
 	];
 
 	public const EXTRA_SETTINGS_GRID_QUESTION_TYPE = [
 		self::ANSWER_GRID_TYPE_CHECKBOX,
 		self::ANSWER_GRID_TYPE_NUMBER,
 		self::ANSWER_GRID_TYPE_RADIO,
+	];
+
+	public const EXTRA_SETTINGS_LINEARSCALE_QUESTION_TYPE = [
+		self::ANSWER_LINEARSCALE_TYPE_RATING,
+		self::ANSWER_LINEARSCALE_TYPE_PROMOTER,
+	];
+
+	/**
+	 * The fixed range of a linear scale with the promoter score sub type
+	 */
+	public const LINEARSCALE_PROMOTER_RANGE = [
+		'optionsLowest' => 0,
+		'optionsHighest' => 10,
 	];
 
 	/**
@@ -266,11 +336,13 @@ class Constants {
 	 */
 	public const EMPTY_EXPIRED = 'expired';
 	public const EMPTY_NOTFOUND = 'notfound';
+	public const EMPTY_NOTYETOPEN = 'notyetopen';
 
 	/**
 	 * Constants related to extra settings for questions
 	 */
 	public const QUESTION_EXTRASETTINGS_OTHER_PREFIX = 'system-other-answer:';
+	public const JUMP_TARGET_SUBMIT = 'submit';
 
 	/**
 	 * Maximum number of submissions returned per paginated API request.

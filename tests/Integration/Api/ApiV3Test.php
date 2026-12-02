@@ -12,6 +12,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ClientException;
 use OCA\Forms\Constants;
 use OCA\Forms\Tests\Integration\IntegrationBase;
+use OCP\IUserManager;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -309,6 +310,7 @@ class ApiV3Test extends IntegrationBase {
 						'hash' => '0123456789abcdef',
 						'title' => 'Title of a Form',
 						'expires' => 0,
+						'opens' => 0,
 						'state' => 0,
 						'lastUpdated' => 123456789,
 						'permissions' => Constants::PERMISSION_ALL,
@@ -321,6 +323,7 @@ class ApiV3Test extends IntegrationBase {
 						'hash' => 'zyxwvutsrq654321',
 						'title' => 'Title of a third Form',
 						'expires' => 0,
+						'opens' => 0,
 						'state' => 0,
 						'lastUpdated' => 123456789,
 						'permissions' => Constants::PERMISSION_ALL,
@@ -356,6 +359,7 @@ class ApiV3Test extends IntegrationBase {
 						'hash' => 'abcdefghij123456',
 						'title' => 'Title of a second Form',
 						'expires' => 0,
+						'opens' => 0,
 						'state' => 0,
 						'lastUpdated' => 123456789,
 						'permissions' => [
@@ -400,6 +404,7 @@ class ApiV3Test extends IntegrationBase {
 						'showToAllUsers' => false
 					],
 					'expires' => 0,
+					'opens' => 0,
 					'state' => 0,
 					'lockedBy' => null,
 					'lockedUntil' => null,
@@ -469,6 +474,7 @@ class ApiV3Test extends IntegrationBase {
 						'showToAllUsers' => false
 					],
 					'expires' => 0,
+					'opens' => 0,
 					'state' => 0,
 					'lockedBy' => null,
 					'lockedUntil' => null,
@@ -738,6 +744,24 @@ class ApiV3Test extends IntegrationBase {
 		$this->assertEquals($before, $after);
 	}
 
+	public function testUpdateFormRejectsOpeningDateAfterExpiration(): void {
+		$resp = $this->http->request('PATCH', "api/v3/forms/{$this->testForms[0]['id']}", [
+			'json' => [
+				'keyValuePairs' => [
+					'expires' => time() + 3600,
+					'opens' => time() + 7200,
+				],
+			],
+			'http_errors' => false,
+		]);
+
+		$this->assertEquals(400, $resp->getStatusCode());
+
+		$form = $this->OcsResponse2Data($this->http->request('GET', "api/v3/forms/{$this->testForms[0]['id']}"));
+		$this->assertEquals(0, $form['expires']);
+		$this->assertEquals(0, $form['opens']);
+	}
+
 	public function testDeleteForm() {
 		$resp = $this->http->request('DELETE', "api/v3/forms/{$this->testForms[0]['id']}");
 		$data = $this->OcsResponse2Data($resp);
@@ -911,6 +935,45 @@ class ApiV3Test extends IntegrationBase {
 		$this->testGetFullForm($fullFormExpected);
 	}
 
+	public function testUpdateQuestionRejectsSubtypeChange(): void {
+		$resp = $this->http->request('POST', "api/v3/forms/{$this->testForms[0]['id']}/questions", [
+			'json' => [
+				'type' => 'grid',
+				'subtype' => 'radio',
+				'text' => 'Grid question',
+			],
+		]);
+		$question = $this->OcsResponse2Data($resp);
+		$this->testForms[0]['questions'][] = $question;
+		$url = "api/v3/forms/{$this->testForms[0]['id']}/questions/{$question['id']}";
+
+		foreach ([['questionType' => 'number'], []] as $extraSettings) {
+			$resp = $this->http->request('PATCH', $url, [
+				'json' => [
+					'keyValuePairs' => [
+						'extraSettings' => $extraSettings,
+					],
+				],
+				'http_errors' => false,
+			]);
+			$this->assertEquals(403, $resp->getStatusCode());
+		}
+
+		$resp = $this->http->request('PATCH', $url, [
+			'json' => [
+				'keyValuePairs' => [
+					'text' => 'Renamed grid question',
+					'extraSettings' => ['questionType' => 'radio'],
+				],
+			],
+		]);
+		$this->assertEquals(200, $resp->getStatusCode());
+
+		$data = $this->OcsResponse2Data($this->http->request('GET', $url));
+		$this->assertEquals('Renamed grid question', $data['text']);
+		$this->assertEquals(['questionType' => 'radio'], $data['extraSettings']);
+	}
+
 	public static function dataReorderQuestions() {
 		$fullFormExpected = self::dataGetFullForm()['getFullForm']['expected'];
 		$fullFormExpected['questions'][0]['order'] = 2;
@@ -1009,6 +1072,54 @@ class ApiV3Test extends IntegrationBase {
 		$this->assertNotContains($fileQuestionId, $questionIds);
 	}
 
+	public static function dataMissingQuestion(): array {
+		return [
+			'deleted question' => [true],
+			'unknown question' => [false],
+		];
+	}
+
+	/**
+	 * @dataProvider dataMissingQuestion
+	 */
+	public function testQuestionEndpointsRejectMissingQuestion(bool $deleted): void {
+		$formId = $this->testForms[0]['id'];
+		$questions = $this->testForms[0]['questions'];
+		$questionId = $deleted ? $questions[1]['id'] : 2147483647;
+		$optionId = $questions[1]['options'][0]['id'];
+		if ($deleted) {
+			$resp = $this->http->request('DELETE', "api/v3/forms/{$formId}/questions/{$questionId}");
+			$this->assertEquals(200, $resp->getStatusCode());
+		}
+		$newOrder = $deleted ? [$questions[0]['id'], $questionId] : [$questions[0]['id'], $questionId, $questions[2]['id']];
+
+		$requests = [
+			'get question' => ['GET', "api/v3/forms/{$formId}/questions/{$questionId}", []],
+			'update question' => ['PATCH', "api/v3/forms/{$formId}/questions/{$questionId}", ['json' => ['keyValuePairs' => ['text' => 'New text']]]],
+			'delete question' => ['DELETE', "api/v3/forms/{$formId}/questions/{$questionId}", []],
+			'clone question' => ['POST', "api/v3/forms/{$formId}/questions", ['json' => ['fromId' => $questionId]]],
+			'reorder questions' => ['PATCH', "api/v3/forms/{$formId}/questions", ['json' => ['newOrder' => $newOrder]]],
+			'new option' => ['POST', "api/v3/forms/{$formId}/questions/{$questionId}/options", ['json' => ['optionTexts' => ['New option']]]],
+			'update option' => ['PATCH', "api/v3/forms/{$formId}/questions/{$questionId}/options/{$optionId}", ['json' => ['keyValuePairs' => ['text' => 'New text']]]],
+			'delete option' => ['DELETE', "api/v3/forms/{$formId}/questions/{$questionId}/options/{$optionId}", []],
+			'reorder options' => ['PATCH', "api/v3/forms/{$formId}/questions/{$questionId}/options", ['json' => ['newOrder' => [$optionId]]]],
+			'upload file' => ['POST', "api/v3/forms/{$formId}/submissions/files/{$questionId}", ['multipart' => [['name' => 'files[]', 'contents' => 'test file content', 'filename' => 'test.txt']]]],
+		];
+		foreach ($requests as $name => [$method, $url, $options]) {
+			$resp = $this->http->request($method, $url, $options + ['http_errors' => false]);
+			$this->assertEquals(404, $resp->getStatusCode(), $name);
+		}
+	}
+
+	public function testUploadFileRejectsNonFileQuestion(): void {
+		$resp = $this->http->request('POST', "api/v3/forms/{$this->testForms[0]['id']}/submissions/files/{$this->testForms[0]['questions'][0]['id']}", [
+			'multipart' => [['name' => 'files[]', 'contents' => 'test file content', 'filename' => 'test.txt']],
+			'http_errors' => false,
+		]);
+
+		$this->assertEquals(400, $resp->getStatusCode());
+	}
+
 	public function testCloneQuestion() {
 		$resp = $this->http->request('POST', "api/v3/forms/{$this->testForms[0]['id']}/questions?fromId=" . $this->testForms[0]['questions'][0]['id']);
 		$data = $this->OcsResponse2Data($resp);
@@ -1062,6 +1173,22 @@ class ApiV3Test extends IntegrationBase {
 
 		$this->assertEquals(201, $resp->getStatusCode());
 		$this->assertEquals($expected, $data);
+	}
+
+	public function testCreateNewOptionRejectsQuestionWithoutOptions(): void {
+		$formId = $this->testForms[0]['id'];
+		$questionId = $this->testForms[0]['questions'][0]['id'];
+		$resp = $this->http->request('POST', "api/v3/forms/{$formId}/questions/{$questionId}/options", [
+			'json' => [
+				'optionTexts' => ['Coffee', 'Tea'],
+			],
+			'http_errors' => false,
+		]);
+
+		$this->assertEquals(400, $resp->getStatusCode());
+
+		$question = $this->OcsResponse2Data($this->http->request('GET', "api/v3/forms/{$formId}/questions/{$questionId}"));
+		$this->assertSame([], $question['options']);
 	}
 
 	public static function dataUpdateOptionProperties() {
@@ -1653,6 +1780,88 @@ class ApiV3Test extends IntegrationBase {
 				],
 			]
 		], $data['submissions'][0]);
+	}
+
+	public function testUpdateFormOpeningDateAfter2038(): void {
+		$resp = $this->http->request('PATCH', "api/v3/forms/{$this->testForms[0]['id']}", [
+			'json' => [
+				'keyValuePairs' => [
+					'opens' => 2200000000,
+				],
+			],
+		]);
+		$this->assertEquals(200, $resp->getStatusCode());
+
+		$form = $this->OcsResponse2Data($this->http->request('GET', "api/v3/forms/{$this->testForms[0]['id']}"));
+		$this->assertEquals(2200000000, $form['opens']);
+	}
+
+	public function testQuestionsHiddenBeforeOpeningDate() {
+		$formId = $this->testForms[2]['id'];
+		$resp = $this->http->request('PATCH', "api/v3/forms/{$formId}", [
+			'json' => [
+				'keyValuePairs' => [
+					'opens' => time() + 3600,
+				],
+			],
+		]);
+		$this->assertEquals(200, $resp->getStatusCode());
+
+		$owner = $this->OcsResponse2Data($this->http->request('GET', "api/v3/forms/{$formId}"));
+		$this->assertCount(1, $owner['questions']);
+
+		// user2 only has the default submit permission
+		$userManager = \OCP\Server::get(IUserManager::class);
+		$user2 = $userManager->get('user2') ?? $userManager->createUser('user2', 'user2');
+		try {
+			$respondent = new Client([
+				'base_uri' => 'http://localhost:8080/ocs/v2.php/apps/forms/',
+				'auth' => ['user2', 'user2'],
+				'headers' => [
+					'OCS-ApiRequest' => 'true',
+					'Accept' => 'application/json'
+				],
+				'http_errors' => false,
+			]);
+
+			$form = $this->OcsResponse2Data($respondent->request('GET', "api/v3/forms/{$formId}"));
+			$this->assertSame([], $form['questions']);
+
+			$resp = $respondent->request('GET', "api/v3/forms/{$formId}/questions");
+			$this->assertEquals(403, $resp->getStatusCode());
+
+			$questionId = $this->testForms[2]['questions'][0]['id'];
+			$resp = $respondent->request('GET', "api/v3/forms/{$formId}/questions/{$questionId}");
+			$this->assertEquals(403, $resp->getStatusCode());
+		} finally {
+			$user2->delete();
+		}
+	}
+
+	public function testNewSubmissionBeforeOpeningDate() {
+		$opens = time() + 3600;
+		$resp = $this->http->request('PATCH', "api/v3/forms/{$this->testForms[0]['id']}", [
+			'json' => [
+				'keyValuePairs' => [
+					'opens' => $opens,
+				],
+			],
+		]);
+		$this->assertEquals(200, $resp->getStatusCode());
+
+		$form = $this->OcsResponse2Data($this->http->request('GET', "api/v3/forms/{$this->testForms[0]['id']}"));
+		$this->assertEquals($opens, $form['opens']);
+
+		$resp = $this->http->request('POST', "api/v3/forms/{$this->testForms[0]['id']}/submissions", [
+			'json' => [
+				'answers' => [
+					$this->testForms[0]['questions'][0]['id'] => ['ShortAnswer!'],
+				],
+			],
+			'http_errors' => false,
+		]);
+
+		$this->assertEquals(403, $resp->getStatusCode());
 	}
 
 	public static function dataDeleteSingleSubmission() {

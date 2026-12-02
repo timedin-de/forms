@@ -5,17 +5,20 @@
 
 <template>
 	<Question
+		ref="rootElement"
 		v-bind="questionProps"
 		:titlePlaceholder="answerType.titlePlaceholder"
 		:warningInvalid="answerType.warningInvalid"
 		:errorMessage="errorMessage"
 		v-on="commonListeners">
-		<template #actions>
+		<template v-if="!isPromoter" #actions>
 			<NcActionInput
+				v-if="!isRating"
 				:modelValue="optionsLowest"
 				type="multiselect"
 				:clearable="false"
 				:label="t('forms', 'Lowest value')"
+				:aria-label-combobox="t('forms', 'Lowest value')"
 				labelOutside
 				:options="[0, 1]"
 				required
@@ -28,7 +31,8 @@
 				:modelValue="optionsHighest"
 				type="multiselect"
 				:clearable="false"
-				:label="t('forms', 'Highest value')"
+				:label="highestLabel"
+				:aria-label-combobox="highestLabel"
 				labelOutside
 				:options="[2, 3, 4, 5, 6, 7, 8, 9, 10]"
 				required
@@ -37,24 +41,81 @@
 					<NcIconSvgWrapper :svg="IconPencil" />
 				</template>
 			</NcActionInput>
+			<NcActionInput
+				v-if="isRating"
+				:modelValue="ratingIcon.id"
+				type="multiselect"
+				:clearable="false"
+				:label="ratingIconLabel"
+				:aria-label-combobox="ratingIconLabel"
+				labelOutside
+				:options="ratingIcons"
+				:reduce="ratingIconId"
+				@update:modelValue="onRatingIconChange">
+				<template #icon>
+					<NcIconSvgWrapper :svg="ratingIcon.outline" />
+				</template>
+			</NcActionInput>
 		</template>
 
+		<fieldset
+			v-if="isRating"
+			class="question-rating"
+			:style="{ '--rating-color': ratingIcon.color }"
+			:aria-label="readOnly ? undefined : text || t('forms', 'Rating')"
+			:aria-labelledby="readOnly ? titleId : undefined"
+			:aria-describedby="readOnly && description ? descriptionId : undefined"
+			:disabled="!readOnly">
+			<label
+				v-for="option in scaleOptions"
+				:key="option"
+				class="question-rating__option"
+				:class="{ 'question-rating__option--on': option <= ratingValue }">
+				<input
+					class="question-rating__input"
+					type="radio"
+					:name="`${id}-answer`"
+					:aria-label="option.toString()"
+					:aria-errormessage="hasError ? errorId : undefined"
+					:aria-invalid="hasError ? 'true' : undefined"
+					:value="option.toString()"
+					:checked="option === ratingValue"
+					:required="isRequired"
+					@change="onChange(option.toString())"
+					@invalid.prevent="validate" />
+				<NcIconSvgWrapper
+					:svg="
+						option <= ratingValue
+							? ratingIcon.filled
+							: ratingIcon.outline
+					"
+					:size="34" />
+			</label>
+		</fieldset>
 		<div
+			v-else
 			class="question__content question-linear-scale"
 			:class="{
 				question__content__edit: !readOnly,
 			}">
-			<NcTextArea
-				v-if="!readOnly"
-				ref="lowest"
-				:modelValue="optionsLabelLowest"
-				class="question-linear-scale__label-input"
-				:label="t('forms', 'Label for lowest value')"
-				:placeholder="t('forms', 'Label (optional)')"
-				resize="none"
-				@input="resizeLabel('lowest')"
-				@blur="onBlur('lowest')"
-				@update:modelValue="onOptionsLabelLowestChange" />
+			<template v-if="!readOnly">
+				<label
+					:for="`q${index}__label_lowest_input`"
+					class="question-linear-scale__label-title question-linear-scale__label-title-lowest">
+					{{ t('forms', 'Label for lowest value') }}
+				</label>
+				<NcTextArea
+					:id="`q${index}__label_lowest_input`"
+					ref="lowest"
+					:modelValue="optionsLabelLowest"
+					class="question-linear-scale__label-input question-linear-scale__label-input-lowest"
+					labelOutside
+					:placeholder="t('forms', 'Label (optional)')"
+					resize="none"
+					@input="resizeLabel('lowest')"
+					@blur="onBlur('lowest')"
+					@update:modelValue="onOptionsLabelLowestChange" />
+			</template>
 			<div
 				v-else-if="optionsLabelLowest !== ''"
 				:id="labelId"
@@ -63,14 +124,21 @@
 			</div>
 			<fieldset
 				class="question-linear-scale__options"
-				:aria-labelledby="titleId"
-				:aria-describedby="description ? descriptionId : undefined">
+				:aria-labelledby="readOnly ? titleId : undefined"
+				:aria-describedby="
+					readOnly && description ? descriptionId : undefined
+				">
 				<legend class="hidden-visually">
 					{{
-						t('forms', 'From {firstOption} to {lastOption}', {
-							firstOption: optionsLabelLowest,
-							lastOption: optionsLabelHighest,
-						})
+						t(
+							'forms',
+							'From {firstOption} to {lastOption}',
+							{
+								firstOption: optionsLabelLowest,
+								lastOption: optionsLabelHighest,
+							},
+							{ escape: false, sanitize: false },
+						)
 					}}
 				</legend>
 				<div
@@ -80,7 +148,8 @@
 					<label :for="`linear-scale-${id}-${option}`">{{ option }}</label>
 					<NcCheckboxRadioSwitch
 						:id="`linear-scale-${id}-${option}`"
-						:aria-describedby="index === 0 ? labelId : undefined"
+						:aria-label="option.toString()"
+						:aria-describedby="optionLabelId(index)"
 						:aria-errormessage="hasError ? errorId : undefined"
 						:aria-invalid="hasError ? 'true' : undefined"
 						:disabled="!readOnly"
@@ -90,23 +159,30 @@
 						type="radio"
 						:required="isRequired"
 						@invalid.prevent="validate"
-						@update:modelValue="onChange"
-						@keydown.enter.exact.prevent="onKeydownEnter" />
+						@update:modelValue="onChange" />
 				</div>
 			</fieldset>
-			<NcTextArea
-				v-if="!readOnly"
-				ref="highest"
-				:modelValue="optionsLabelHighest"
-				class="question-linear-scale__label-input"
-				:label="t('forms', 'Label (optional)')"
-				:aria-label="t('forms', 'Label for highest value')"
-				resize="none"
-				@input="resizeLabel('highest')"
-				@blur="onBlur('highest')"
-				@update:modelValue="onOptionsLabelHighestChange" />
+			<template v-if="!readOnly">
+				<label
+					:for="`q${index}__label_highest_input`"
+					class="question-linear-scale__label-title question-linear-scale__label-title-highest">
+					{{ t('forms', 'Label for highest value') }}
+				</label>
+				<NcTextArea
+					:id="`q${index}__label_highest_input`"
+					ref="highest"
+					:modelValue="optionsLabelHighest"
+					class="question-linear-scale__label-input question-linear-scale__label-input-highest"
+					labelOutside
+					:placeholder="t('forms', 'Label (optional)')"
+					resize="none"
+					@input="resizeLabel('highest')"
+					@blur="onBlur('highest')"
+					@update:modelValue="onOptionsLabelHighestChange" />
+			</template>
 			<div
 				v-else-if="optionsLabelHighest !== ''"
+				:id="labelHighestId"
 				class="question-linear-scale__label question-linear-scale__label-highest">
 				{{ optionsLabelHighest }}
 			</div>
@@ -118,6 +194,8 @@
 </template>
 
 <script lang="ts">
+import type { RatingIcon } from '../../models/RatingIcons.ts'
+
 import IconPencil from '@material-symbols/svg-400/outlined/edit.svg?raw'
 import { t } from '@nextcloud/l10n'
 import { computed, defineComponent, nextTick, onMounted, ref } from 'vue'
@@ -131,12 +209,19 @@ import {
 	QUESTION_PROPS,
 	useQuestion,
 } from '../../composables/useQuestion.ts'
+import {
+	getLinearScaleDefaultLabels,
+	LinearScaleType,
+} from '../../models/Constants.ts'
+import { getRatingIcon, RATING_ICONS } from '../../models/RatingIcons.ts'
 
 type LinearScaleExtraSettings = {
 	optionsLowest?: number | null
 	optionsHighest?: number | null
 	optionsLabelLowest?: string | null
 	optionsLabelHighest?: string | null
+	questionType?: string
+	ratingIcon?: string | null
 }
 
 export default defineComponent({
@@ -154,7 +239,8 @@ export default defineComponent({
 	emits: [...QUESTION_EMITS, 'update:values'],
 
 	setup(props, { emit }) {
-		const question = useQuestion(props, { emit })
+		const rootElement = ref<{ $el?: HTMLElement } | null>(null)
+		const question = useQuestion(props, { emit, rootElement })
 		const values = computed<string[]>(() => {
 			return props.values as string[]
 		})
@@ -163,11 +249,31 @@ export default defineComponent({
 				(props.extraSettings as LinearScaleExtraSettings | undefined) ?? {}
 			)
 		})
+		const isRating = computed<boolean>(
+			() => extraSettings.value.questionType === LinearScaleType.Rating,
+		)
+		const ratingIcon = computed<RatingIcon>(() =>
+			getRatingIcon(extraSettings.value.ratingIcon),
+		)
+		const ratingValue = computed<number>(
+			() => parseInt(values.value?.[0] ?? '') || 0,
+		)
+		// TRANSLATORS Label of the choice between stars, hearts and thumbs up as the icons of a rating
+		const ratingIconLabel = t('forms', 'Icon')
+		const highestLabel = computed<string>(() =>
+			isRating.value
+				? // TRANSLATORS Label of the choice of how many icons a rating offers, the highest rating that can be given
+					t('forms', 'Highest rating')
+				: t('forms', 'Highest value'),
+		)
+		const isPromoter = computed<boolean>(
+			() => extraSettings.value.questionType === LinearScaleType.Promoter,
+		)
 		const lowest = ref<{ $refs: { input: HTMLTextAreaElement } } | null>(null)
 		const highest = ref<{ $refs: { input: HTMLTextAreaElement } } | null>(null)
 
-		const defaultLowestLabel = t('forms', 'Strongly disagree')
-		const defaultHighestLabel = t('forms', 'Strongly agree')
+		const { lowest: defaultLowestLabel, highest: defaultHighestLabel } =
+			getLinearScaleDefaultLabels(extraSettings.value.questionType)
 
 		const optionsLowest = computed<number>({
 			get: () => {
@@ -227,6 +333,34 @@ export default defineComponent({
 		 * ID for the label for the lowest option
 		 */
 		const labelId = computed(() => 'q' + props.index + '__label_lowest')
+
+		/**
+		 * ID for the label for the highest option
+		 */
+		const labelHighestId = computed(() => 'q' + props.index + '__label_highest')
+
+		/**
+		 * ID of the shown label that describes an option: the lowest label for the first option,
+		 * the highest label for the last one
+		 *
+		 * @param index the position of the option
+		 */
+		const optionLabelId = (index: number): string | undefined => {
+			if (!props.readOnly) {
+				return undefined
+			}
+			if (index === 0 && optionsLabelLowest.value !== '') {
+				return labelId.value
+			}
+			if (
+				index === scaleOptions.value.length - 1
+				&& optionsLabelHighest.value !== ''
+			) {
+				return labelHighestId.value
+			}
+			return undefined
+		}
+
 		const isUnique = computed(() => props.answerType.unique === true)
 
 		/**
@@ -251,7 +385,7 @@ export default defineComponent({
 		}
 
 		onMounted(() => {
-			if (!props.readOnly) {
+			if (!props.readOnly && !isRating.value) {
 				resizeLabel('lowest')
 				resizeLabel('highest')
 			}
@@ -272,6 +406,20 @@ export default defineComponent({
 
 		const onChange = (option: string): void => {
 			emit('update:values', [option])
+			question.errorMessage.value = null
+		}
+
+		/**
+		 * The id of a rating icon, the value the icon dropdown stands for
+		 *
+		 * @param icon the rating icon
+		 */
+		const ratingIconId = (icon: RatingIcon): RatingIcon['id'] => icon.id
+
+		const onRatingIconChange = (icon: RatingIcon['id']): void => {
+			question.onExtraSettingsChange({
+				ratingIcon: icon === RATING_ICONS[0].id ? null : icon,
+			})
 		}
 
 		const onOptionsLowestChange = (value: number): void => {
@@ -312,6 +460,7 @@ export default defineComponent({
 
 		return {
 			...question,
+			rootElement,
 			IconPencil,
 			t,
 			lowest,
@@ -320,10 +469,21 @@ export default defineComponent({
 			isUnique,
 			questionValues,
 			labelId,
+			labelHighestId,
+			optionLabelId,
 			optionsLowest,
 			optionsHighest,
 			optionsLabelLowest,
 			optionsLabelHighest,
+			isRating,
+			highestLabel,
+			ratingIcon,
+			ratingIconLabel,
+			ratingIconId,
+			ratingIcons: RATING_ICONS,
+			ratingValue,
+			onRatingIconChange,
+			isPromoter,
 			validate,
 			onChange,
 			onOptionsLowestChange,
@@ -338,6 +498,64 @@ export default defineComponent({
 </script>
 
 <style lang="scss" scoped>
+.question-rating {
+	align-items: center;
+	border: none;
+	display: flex;
+	flex-wrap: wrap;
+	gap: calc(4 * var(--default-grid-baseline));
+	margin: 0;
+	padding: 0;
+
+	&__option {
+		align-items: center;
+		border-radius: var(--border-radius);
+		color: var(--color-text-maxcontrast);
+		cursor: pointer;
+		display: inline-flex;
+		justify-content: center;
+		min-height: var(--default-clickable-area);
+		min-width: var(--default-clickable-area);
+		position: relative;
+		transition:
+			color 0.1s ease-in-out,
+			transform 0.1s ease-in-out;
+
+		&:has(:focus-visible) {
+			outline: 2px solid var(--color-primary-element);
+			outline-offset: -2px;
+		}
+
+		&--on {
+			color: var(--rating-color);
+		}
+
+		@media (prefers-reduced-motion: reduce) {
+			transition: none;
+		}
+	}
+
+	&__input {
+		height: 100%;
+		inset: 0;
+		margin: 0;
+		opacity: 0 !important;
+		pointer-events: none;
+		position: absolute;
+		width: 100%;
+	}
+
+	&:disabled &__option {
+		cursor: default;
+	}
+
+	@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+		&:not(:disabled) &__option:hover {
+			transform: scale(1.1);
+		}
+	}
+}
+
 .question__content {
 	display: flex;
 
@@ -347,9 +565,17 @@ export default defineComponent({
 
 	&__edit {
 		margin-inline-start: -12px;
+		margin-inline-end: calc(var(--clickable-area-large) - 2px);
+		display: grid;
+		grid-template-columns: 120px 1fr 120px;
+		grid-template-areas:
+			'lowest-title . highest-title'
+			'lowest options highest';
+		align-items: center;
 
 		@media (max-width: 768px) {
-			margin-inline-end: calc(var(--clickable-area-large) - 2px);
+			grid-template-columns: 1fr;
+			grid-template-areas: 'lowest-title' 'lowest' 'options' 'highest-title' 'highest';
 		}
 	}
 
@@ -383,13 +609,39 @@ export default defineComponent({
 			min-height: fit-content;
 			flex-shrink: 0;
 
+			&-lowest {
+				grid-area: lowest;
+			}
+
+			&-highest {
+				grid-area: highest;
+			}
+
 			@media (max-width: 768px) {
 				width: 100%; // Full width on smaller screens
 				padding-block: var(--default-grid-baseline);
 			}
 		}
 
+		&__label-title {
+			align-self: end;
+			margin-bottom: var(--default-grid-baseline);
+			padding-inline: calc(var(--border-width-input-focused, 2px) + 10px);
+			font-size: 13px;
+			font-weight: var(--font-weight-element, 500);
+			line-height: 1.5;
+
+			&-lowest {
+				grid-area: lowest-title;
+			}
+
+			&-highest {
+				grid-area: highest-title;
+			}
+		}
+
 		&__options {
+			grid-area: options;
 			width: 100%;
 			display: flex;
 			flex-direction: row;

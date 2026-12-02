@@ -8,23 +8,38 @@
 		<NcAppNavigation
 			v-if="canCreateForms || hasForms"
 			:aria-label="t('forms', 'Forms navigation')">
-			<NcAppNavigationNew
-				v-if="canCreateForms"
-				:text="t('forms', 'New form')"
-				@click="onNewForm">
-				<template #icon>
-					<NcIconSvgWrapper :svg="IconPlus" />
-				</template>
-			</NcAppNavigationNew>
+			<template #search>
+				<NcAppNavigationSearch
+					v-model="filterText"
+					:label="t('forms', 'Filter forms')" />
+			</template>
 
 			<!-- Form-Owner-->
-			<template v-if="ownedForms.length > 0">
+			<template v-if="canCreateForms || ownedForms.length > 0">
 				<NcAppNavigationCaption
 					isHeading
 					class="forms-navigation__list-heading"
 					headingId="forms-navigation-your-forms"
-					:name="t('forms', 'Your forms')" />
-				<ul aria-labelledby="forms-navigation-your-forms">
+					:name="t('forms', 'Your forms')"
+					:inline="2">
+					<template v-if="canCreateForms" #actions>
+						<NcActionButton @click="onUploadForm()">
+							<template #icon>
+								<NcIconSvgWrapper :svg="IconUpload" />
+							</template>
+							{{ t('forms', 'Import form') }}
+						</NcActionButton>
+						<NcActionButton @click="onNewForm">
+							<template #icon>
+								<NcIconSvgWrapper :svg="IconPlus" />
+							</template>
+							{{ t('forms', 'New form') }}
+						</NcActionButton>
+					</template>
+				</NcAppNavigationCaption>
+				<ul
+					v-if="ownedForms.length > 0"
+					aria-labelledby="forms-navigation-your-forms">
 					<AppNavigationForm
 						v-for="form in ownedForms"
 						:key="form.id"
@@ -55,6 +70,12 @@
 				</ul>
 			</template>
 
+			<p role="status" class="forms-navigation__no-results">
+				<template v-if="hasNoFilterResults">
+					{{ t('forms', 'No forms match your filter') }}
+				</template>
+			</p>
+
 			<template #footer>
 				<div v-if="archivedForms.length > 0" class="forms-navigation-footer">
 					<NcButton
@@ -84,6 +105,23 @@
 			</NcEmptyContent>
 
 			<NcEmptyContent
+				v-else-if="formLoadingError"
+				class="forms-emptycontent"
+				role="alert"
+				:name="
+					formLoadingError === 'rate-limit'
+						? t('forms', 'Too many requests')
+						: t('forms', 'An error occurred while loading the form')
+				"
+				:description="
+					t('forms', 'Please reload the page or try again later.')
+				">
+				<template #icon>
+					<NcIconSvgWrapper :svg="FormsIcon" :size="64" />
+				</template>
+			</NcEmptyContent>
+
+			<NcEmptyContent
 				v-else-if="!hasForms"
 				class="forms-emptycontent"
 				:name="t('forms', 'No forms created yet')">
@@ -91,9 +129,14 @@
 					<NcIconSvgWrapper :svg="FormsIcon" :size="64" />
 				</template>
 				<template v-if="canCreateForms" #action>
-					<NcButton variant="primary" @click="onNewForm">
-						{{ t('forms', 'Create a form') }}
-					</NcButton>
+					<div class="form-buttons">
+						<NcButton variant="primary" @click="onNewForm">
+							{{ t('forms', 'Create a form') }}
+						</NcButton>
+						<NcButton variant="secondary" @click="onUploadForm">
+							{{ t('forms', 'Import a form') }}
+						</NcButton>
+					</div>
 				</template>
 			</NcEmptyContent>
 
@@ -109,9 +152,14 @@
 					<NcIconSvgWrapper :svg="FormsIcon" :size="64" />
 				</template>
 				<template v-if="canCreateForms" #action>
-					<NcButton variant="primary" @click="onNewForm">
-						{{ t('forms', 'Create new form') }}
-					</NcButton>
+					<div class="form-buttons">
+						<NcButton variant="primary" @click="onNewForm">
+							{{ t('forms', 'Create new form') }}
+						</NcButton>
+						<NcButton variant="secondary" @click="onUploadForm">
+							{{ t('forms', 'Import a form') }}
+						</NcButton>
+					</div>
 				</template>
 			</NcEmptyContent>
 		</NcAppContent>
@@ -120,10 +168,12 @@
 		<template v-else>
 			<router-view
 				:form="selectedForm"
+				:formPreloaded="preloadedFormHash === routeHash"
 				isLoggedIn
 				:sidebarOpened="sidebarOpened"
 				@update:form="updateSelectedForm"
 				@update:sidebarOpened="sidebarOpened = $event"
+				@formPreloadConsumed="preloadedFormHash = null"
 				@openSharing="openSharing" />
 			<Sidebar
 				v-if="
@@ -138,6 +188,30 @@
 				@update:active="sidebarActive = $event" />
 		</template>
 
+		<!-- Import form modal -->
+		<NcDialog
+			v-model:open="showVersionMismatch"
+			contentClasses="modal-content"
+			:name="t('forms', 'Version mismatch')"
+			outTransition
+			@close="closeModal">
+			<template #default>
+				<p>
+					{{
+						t(
+							'forms',
+							'The version of the uploaded form is newer than the installed app version. Do you still want to import the form?',
+						)
+					}}
+				</p>
+			</template>
+			<template #actions>
+				<NcButton variant="error" @click="onImportForm">
+					{{ t('forms', 'I understand, import this form') }}
+				</NcButton>
+			</template>
+		</NcDialog>
+
 		<!-- Archived forms modal -->
 		<ArchivedFormsModal
 			v-model:open="showArchivedForms"
@@ -151,7 +225,8 @@ import type { FormsForm } from './types/Entities.d.ts'
 
 import IconPlus from '@material-symbols/svg-400/outlined/add.svg?raw'
 import IconArchive from '@material-symbols/svg-400/outlined/archive.svg?raw'
-import axios from '@nextcloud/axios'
+import IconUpload from '@material-symbols/svg-400/outlined/upload.svg?raw'
+import axios, { isAxiosError } from '@nextcloud/axios'
 import { showError } from '@nextcloud/dialogs'
 import { emit, subscribe, unsubscribe } from '@nextcloud/event-bus'
 import { loadState } from '@nextcloud/initial-state'
@@ -159,15 +234,19 @@ import { t } from '@nextcloud/l10n'
 import moment from '@nextcloud/moment'
 import { generateOcsUrl } from '@nextcloud/router'
 import { useIsMobile } from '@nextcloud/vue'
+import semverCompare from 'semver/functions/compare'
+import semverValid from 'semver/functions/valid'
 import { defineComponent } from 'vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import NcActionButton from '@nextcloud/vue/components/NcActionButton'
 import NcAppContent from '@nextcloud/vue/components/NcAppContent'
 import NcAppNavigation from '@nextcloud/vue/components/NcAppNavigation'
 import NcAppNavigationCaption from '@nextcloud/vue/components/NcAppNavigationCaption'
-import NcAppNavigationNew from '@nextcloud/vue/components/NcAppNavigationNew'
+import NcAppNavigationSearch from '@nextcloud/vue/components/NcAppNavigationSearch'
 import NcButton from '@nextcloud/vue/components/NcButton'
 import NcContent from '@nextcloud/vue/components/NcContent'
+import NcDialog from '@nextcloud/vue/components/NcDialog'
 import NcEmptyContent from '@nextcloud/vue/components/NcEmptyContent'
 import NcIconSvgWrapper from '@nextcloud/vue/components/NcIconSvgWrapper'
 import NcLoadingIcon from '@nextcloud/vue/components/NcLoadingIcon'
@@ -190,13 +269,15 @@ export default defineComponent({
 		AppNavigationForm,
 		ArchivedFormsModal,
 		NcIconSvgWrapper,
+		NcActionButton,
 		NcAppContent,
 		NcAppNavigation,
 		NcAppNavigationCaption,
-		NcAppNavigationNew,
+		NcAppNavigationSearch,
 		NcButton,
 		NcContent,
 		NcEmptyContent,
+		NcDialog,
 		NcLoadingIcon,
 		Sidebar,
 	},
@@ -207,11 +288,25 @@ export default defineComponent({
 		const isMobile = useIsMobile()
 
 		const loading = ref(true)
+		const formsLoaded = ref(false)
+		const formLoadingError = ref<'rate-limit' | 'generic' | null>(null)
+		const preloadedFormHash = ref<string | null>(null)
+		const initialHash = router.resolve(router.options.history.location).params
+			.hash
+		const initialFormId = loadState<number | 'invalid'>(
+			formsAppName,
+			'formId',
+			'invalid',
+		)
 		const sidebarOpened = ref(false)
 		const sidebarActive = ref('forms-sharing')
 		const forms = ref<FormsForm[]>([])
 		const allSharedForms = ref<FormsForm[]>([])
 		const showArchivedForms = ref(false)
+		const filterText = ref('')
+		const showVersionMismatch = ref(false)
+		let formForImport: Record<string, unknown> | undefined
+		const appVersion = loadState(formsAppName, 'appVersion', '') as string
 		const appConfig = loadState(formsAppName, 'appConfig') as {
 			canCreateForms?: boolean
 			allowComments?: boolean
@@ -229,13 +324,6 @@ export default defineComponent({
 		})
 
 		const routeAllowed = computed<boolean>(() => {
-			if (
-				loading.value
-				&& loadState(formsAppName, 'formId', 'invalid') === 'invalid'
-			) {
-				return false
-			}
-
 			if (!routeHash.value) {
 				return false
 			}
@@ -250,7 +338,6 @@ export default defineComponent({
 			)
 
 			if (form === undefined) {
-				fetchPartialForm(routeHash.value)
 				return false
 			}
 
@@ -301,17 +388,45 @@ export default defineComponent({
 			return allSharedForms.value.length > 0 || forms.value.length > 0
 		})
 
-		const ownedForms = computed(() => {
-			return forms.value.filter(
-				(form) => form.state !== FormState.FormArchived,
-			)
-		})
+		/**
+		 * Fold a text to lower case without diacritics for comparison.
+		 *
+		 * @param text The text to fold.
+		 * @return The folded text.
+		 */
+		const foldText = (text: string): string =>
+			text
+				.normalize('NFD')
+				.replace(/\p{Diacritic}/gu, '')
+				.toLowerCase()
 
-		const sharedForms = computed(() => {
-			return allSharedForms.value.filter(
-				(form) => form.state !== FormState.FormArchived,
+		const filterQuery = computed(() => foldText(filterText.value.trim()))
+
+		/**
+		 * Filter the forms that are not archived and whose title contains the navigation filter text.
+		 *
+		 * @param list The forms to filter.
+		 * @return The matching forms.
+		 */
+		const filterActiveForms = (list: FormsForm[]): FormsForm[] =>
+			list.filter(
+				(form) =>
+					form.state !== FormState.FormArchived
+					&& foldText(form.title || t('forms', 'New form')).includes(
+						filterQuery.value,
+					),
 			)
-		})
+
+		const ownedForms = computed(() => filterActiveForms(forms.value))
+
+		const sharedForms = computed(() => filterActiveForms(allSharedForms.value))
+
+		const hasNoFilterResults = computed(
+			() =>
+				filterQuery.value !== ''
+				&& ownedForms.value.length === 0
+				&& sharedForms.value.length === 0,
+		)
 
 		const archivedForms = computed(() => {
 			return [...forms.value, ...allSharedForms.value].filter(
@@ -365,6 +480,7 @@ export default defineComponent({
 			}
 
 			loading.value = false
+			formsLoaded.value = true
 		}
 
 		/**
@@ -414,64 +530,90 @@ export default defineComponent({
 			}
 		}
 
-		/**
-		 * Fetch a partial form by its hash after initial load completes.
-		 *
-		 * @param hash The hash of the form to fetch.
-		 */
-		async function fetchPartialForm(hash: string): Promise<void> {
-			await new Promise<void>((resolve) => {
-				const wait = () => {
-					if (loading.value) {
-						window.setTimeout(wait, 250)
-					} else {
-						resolve()
-					}
+		watch(
+			[routeHash, formsLoaded],
+			async ([hash, loaded], _previous, onCleanup) => {
+				if (!loaded) {
+					return
 				}
-				wait()
-			})
 
-			loading.value = true
-			if (
-				[...forms.value, ...allSharedForms.value].find(
-					(form) => form.hash === hash,
-				) === undefined
-			) {
+				loading.value = false
+				formLoadingError.value = null
+				preloadedFormHash.value = null
+				if (
+					!hash
+					|| deletedFormHash.value === hash
+					|| [...forms.value, ...allSharedForms.value].some(
+						(form) => form.hash === hash,
+					)
+				) {
+					return
+				}
+
+				const formNotFound = () => {
+					showError(t('forms', 'Form not found'))
+					void router.replace({ name: 'root' })
+				}
+
+				if (hash !== initialHash || initialFormId === 'invalid') {
+					formNotFound()
+					return
+				}
+
+				let active = true
+				onCleanup(() => {
+					active = false
+				})
+				loading.value = true
 				try {
 					const response = await axios.get(
 						generateOcsUrl('apps/forms/api/v3/forms/{id}', {
-							id: loadState(formsAppName, 'formId'),
+							id: initialFormId,
 						}),
 					)
 					const form = OcsResponse2Data<FormsForm>(response)
 
-					if (
-						form.permissions.includes(PERMISSION_TYPES.PERMISSION_SUBMIT)
-					) {
-						allSharedForms.value.push(form)
+					if (!active) {
+						return
 					}
-				} catch (error: unknown) {
-					logger.error(`Form ${hash} not found`, { error })
-					showError(t('forms', 'Form not found'))
 
 					if (
-						typeof error === 'object'
-						&& error !== null
-						&& 'response' in error
-						&& [403, 404].includes(
-							(error as { response?: { status?: number } }).response
-								?.status ?? 0,
+						form.hash !== hash
+						|| !form.permissions.includes(
+							PERMISSION_TYPES.PERMISSION_SUBMIT,
 						)
 					) {
-						if (route.name !== 'root') {
-							router.push({ name: 'root' })
-						}
+						logger.error(
+							`Form ${hash} does not match the requested route or permissions`,
+						)
+						formNotFound()
+						return
+					}
+					preloadedFormHash.value = hash
+					allSharedForms.value.push(form)
+				} catch (error: unknown) {
+					if (!active) {
+						return
+					}
+					logger.error(`Error while loading form ${hash}`, { error })
+					if (isAxiosError(error) && error.response?.status === 429) {
+						formLoadingError.value = 'rate-limit'
+					} else if (
+						isAxiosError(error)
+						&& [403, 404].includes(error.response?.status ?? 0)
+					) {
+						formNotFound()
+					} else {
+						formLoadingError.value = 'generic'
+					}
+				} finally {
+					if (active) {
+						loading.value = false
 					}
 				}
-			}
-
-			loading.value = false
-		}
+			},
+			{ flush: 'sync' },
+		)
 
 		const onNewForm = async () => {
 			try {
@@ -480,6 +622,7 @@ export default defineComponent({
 				)
 				const newForm = OcsResponse2Data<FormsForm>(response)
 				forms.value.unshift(newForm)
+				filterText.value = ''
 				router.push({
 					name: 'edit',
 					params: { hash: newForm.hash },
@@ -500,6 +643,7 @@ export default defineComponent({
 				)
 				const newForm = OcsResponse2Data<FormsForm>(response)
 				forms.value.unshift(newForm)
+				filterText.value = ''
 				router.push({
 					name: 'edit',
 					params: { hash: newForm.hash },
@@ -509,6 +653,84 @@ export default defineComponent({
 				logger.error(`Unable to copy form ${id}`, { error })
 				showError(t('forms', 'Unable to copy form'))
 			}
+		}
+
+		const onImportForm = async () => {
+			showVersionMismatch.value = false
+			try {
+				const response = await axios.post(
+					generateOcsUrl('apps/forms/api/v3/forms?import=1'),
+					{ formData: formForImport },
+				)
+				const newForm = OcsResponse2Data<FormsForm>(response)
+				forms.value.unshift(newForm)
+				router.push({
+					name: 'edit',
+					params: { hash: newForm.hash },
+				})
+				mobileCloseNavigation()
+			} catch (error) {
+				logger.error(`Unable to import form`, { error })
+				showError(t('forms', 'Unable to import form'))
+			}
+		}
+
+		const onUploadForm = () => {
+			// Open file pickers
+			const fileInput = document.createElement('input')
+			fileInput.type = 'file'
+			fileInput.accept = '.json,application/json'
+
+			fileInput.addEventListener('change', () => {
+				const file = fileInput.files?.[0]
+				if (!file) return
+				const isJson =
+					file.type === 'application/json'
+					|| (file.type === ''
+						&& file.name.toLowerCase().endsWith('.json'))
+				if (!isJson || file.size > 1000 * 1000) {
+					showError(t('forms', 'Invalid file type or file too large'))
+					return
+				}
+
+				const reader = new FileReader()
+				reader.addEventListener('load', async () => {
+					let formObject
+					try {
+						formObject = JSON.parse(
+							(reader.result as string | null) ?? '',
+						)
+					} catch (error) {
+						logger.error('Invalid JSON in uploaded file', { error })
+						showError(t('forms', 'Invalid JSON file'))
+						return
+					}
+					if (
+						!semverValid(formObject?.appVersion)
+						|| typeof formObject.form !== 'object'
+						|| formObject.form === null
+					) {
+						showError(t('forms', 'Invalid form file format'))
+						return
+					}
+					formForImport = formObject.form
+					if (
+						!semverValid(appVersion)
+						|| semverCompare(appVersion, formObject.appVersion) === -1
+					) {
+						showVersionMismatch.value = true
+					} else {
+						await onImportForm()
+					}
+				})
+				reader.readAsText(file)
+			})
+			fileInput.click()
+		}
+
+		const closeModal = () => {
+			showVersionMismatch.value = false
+			formForImport = undefined
 		}
 
 		const onDeleteForm = async (id: number): Promise<void> => {
@@ -596,11 +818,16 @@ export default defineComponent({
 		return {
 			t,
 			loading,
+			formLoadingError,
+			preloadedFormHash,
 			sidebarOpened,
 			sidebarActive,
 			forms,
 			allSharedForms,
 			showArchivedForms,
+			filterText,
+			hasNoFilterResults,
+			showVersionMismatch,
 			canCreateForms,
 			allowComments,
 			isMobile,
@@ -616,13 +843,16 @@ export default defineComponent({
 			mobileCloseNavigation,
 			openSharing,
 			loadForms,
-			fetchPartialForm,
 			onNewForm,
 			onCloneForm,
+			onUploadForm,
 			onDeleteForm,
+			onImportForm,
+			closeModal,
 			onLastUpdatedByEventBus,
 			IconPlus,
 			IconArchive,
+			IconUpload,
 			FormsIcon,
 		}
 	},
@@ -630,6 +860,12 @@ export default defineComponent({
 </script>
 
 <style scoped lang="scss">
+.form-buttons {
+	display: flex;
+	justify-content: flex-end;
+	gap: 6px;
+}
+
 .forms-navigation-footer {
 	display: flex;
 	flex-direction: column;
@@ -644,6 +880,12 @@ export default defineComponent({
 		// Make the list more condensed
 		margin-block: 0;
 	}
+}
+
+.forms-navigation__no-results {
+	padding-inline: calc(var(--default-grid-baseline) * 4);
+	margin: 0;
+	color: var(--color-text-maxcontrast);
 }
 
 .forms-emptycontent {

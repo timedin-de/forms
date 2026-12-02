@@ -3,8 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-import type { Ref } from 'vue'
-import type { FormsOption } from '../types/Entities.d.ts'
+import type { PropType, Ref } from 'vue'
+import type { AnswerTypeConfig } from '../models/AnswerTypes.ts'
+import type {
+	FormsOption,
+	FormsQuestion,
+	FormsQuestionExtraSettings,
+	MaxStringLengths,
+} from '../types/Entities.d.ts'
+import type { Jumps } from './useJumps.ts'
 
 import axios from '@nextcloud/axios'
 import { showError } from '@nextcloud/dialogs'
@@ -12,9 +19,11 @@ import { emit as emitEvent } from '@nextcloud/event-bus'
 import { t } from '@nextcloud/l10n'
 import { generateOcsUrl } from '@nextcloud/router'
 import debounce from 'debounce'
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onDeactivated, ref, toRaw, watch } from 'vue'
 import { INPUT_DEBOUNCE_MS } from '../models/Constants.ts'
 import logger from '../utils/Logger.ts'
+import OcsResponse2Data from '../utils/OcsResponse2Data.ts'
+import { useJumps } from './useJumps.ts'
 
 export const QUESTION_EMITS = [
 	'update:text',
@@ -25,7 +34,6 @@ export const QUESTION_EMITS = [
 	'update:values',
 	'delete',
 	'clone',
-	'keydown',
 	'moveDown',
 	'moveUp',
 ]
@@ -60,7 +68,7 @@ export const QUESTION_PROPS = {
 		default: '',
 	},
 	values: {
-		type: [Array, Object],
+		type: [Array, Object] as PropType<unknown[] | Record<string, unknown>>,
 		default() {
 			return []
 		},
@@ -78,7 +86,7 @@ export const QUESTION_PROPS = {
 		default: null,
 	},
 	answerType: {
-		type: Object,
+		type: Object as PropType<AnswerTypeConfig>,
 		required: true,
 	},
 	readOnly: {
@@ -86,11 +94,11 @@ export const QUESTION_PROPS = {
 		default: false,
 	},
 	maxStringLengths: {
-		type: Object,
+		type: Object as PropType<MaxStringLengths>,
 		required: true,
 	},
 	extraSettings: {
-		default: () => {
+		default: (): FormsQuestionExtraSettings => {
 			return {}
 		},
 	},
@@ -108,6 +116,40 @@ export const QUESTION_PROPS = {
 		type: Boolean,
 		default: false,
 	},
+	/**
+	 * Error shown instead of the error of the last validation, `null` for none
+	 */
+	answerError: {
+		type: String,
+		default: null,
+	},
+} as const
+
+const questionRequests = new Map<number, Promise<unknown>>()
+
+/**
+ * Send a request once the earlier requests of the questions have finished; later requests of these questions wait for it.
+ *
+ * @param questionIds the ids of the questions the request changes
+ * @param request sends the request
+ */
+export function queueQuestionRequest<T>(
+	questionIds: number[],
+	request: () => Promise<T>,
+): Promise<T> {
+	const result = Promise.allSettled(
+		questionIds.map((id) => questionRequests.get(id)),
+	).then(request)
+	const done = result.catch(() => undefined)
+	questionIds.forEach((id) => {
+		questionRequests.set(id, done)
+		done.then(() => {
+			if (questionRequests.get(id) === done) {
+				questionRequests.delete(id)
+			}
+		})
+	})
+	return result
 }
 
 interface RootElementLike {
@@ -129,11 +171,12 @@ interface QuestionPropsLike {
 	isRequired: boolean
 	readOnly: boolean
 	name: string
-	maxStringLengths: Record<string, number>
+	maxStringLengths: MaxStringLengths
 	canMoveUp: boolean
 	canMoveDown: boolean
 	extraSettings: Record<string, unknown>
 	options: FormsOption[]
+	answerError?: string | null
 	[key: string]: unknown
 }
 
@@ -143,10 +186,11 @@ interface QuestionForwardedProps {
 	description: string
 	isRequired: boolean
 	readOnly: boolean
-	maxStringLengths: Record<string, number>
+	maxStringLengths: MaxStringLengths
 	name: string
 	canMoveUp: boolean
 	canMoveDown: boolean
+	jumps: Jumps
 }
 
 /**
@@ -156,7 +200,50 @@ interface QuestionForwardedProps {
  * @param options Emits bridge for forwarding events to parent components.
  */
 export function useQuestion(props: QuestionPropsLike, options: UseQuestionOptions) {
-	const errorMessage = ref<string | null>(null)
+	const validationError = ref<string | null>(null)
+	const errorMessage = computed<string | null>({
+		get: () => props.answerError ?? validationError.value,
+		set: (message) => {
+			validationError.value = message
+		},
+	})
+	watch(
+		() => props.answerError,
+		(current, previous) => {
+			if (previous && !current) {
+				validationError.value = null
+			}
+		},
+	)
+	onDeactivated(() => {
+		errorMessage.value = null
+	})
+
+	let pendingExtraSettings: Record<string, unknown> = {}
+	const saveExtraSettings = debounce(function () {
+		const newExtraSettings = { ...props.extraSettings, ...pendingExtraSettings }
+		pendingExtraSettings = {}
+		saveQuestionProperty('extraSettings', newExtraSettings)
+	}, INPUT_DEBOUNCE_MS)
+
+	/**
+	 * Show changed extra settings at once and save them; changes within the debounce time are saved together
+	 *
+	 * @param newSettings the changed extra settings
+	 */
+	const onExtraSettingsChange = (newSettings: Record<string, unknown>): void => {
+		pendingExtraSettings = { ...pendingExtraSettings, ...newSettings }
+		options.emit('update:extraSettings', {
+			...props.extraSettings,
+			...pendingExtraSettings,
+		})
+		saveExtraSettings()
+	}
+
+	const jumps = useJumps(props, (newSettings: Record<string, unknown>): void => {
+		onExtraSettingsChange(newSettings)
+		saveExtraSettings.flush()
+	})
 
 	const questionProps = computed<QuestionForwardedProps>(() => ({
 		index: props.index,
@@ -168,6 +255,7 @@ export function useQuestion(props: QuestionPropsLike, options: UseQuestionOption
 		name: props.name,
 		canMoveUp: props.canMoveUp,
 		canMoveDown: props.canMoveDown,
+		jumps,
 	}))
 
 	const titleId = computed(() => {
@@ -209,14 +297,6 @@ export function useQuestion(props: QuestionPropsLike, options: UseQuestionOption
 		saveQuestionProperty('isRequired', isRequiredValue)
 	}, INPUT_DEBOUNCE_MS)
 
-	const onExtraSettingsChange = debounce(function (
-		newSettings: Record<string, unknown>,
-	) {
-		const newExtraSettings = { ...props.extraSettings, ...newSettings }
-		options.emit('update:extraSettings', newExtraSettings)
-		saveQuestionProperty('extraSettings', newExtraSettings)
-	}, INPUT_DEBOUNCE_MS)
-
 	const onNameChange = debounce(function (name: string) {
 		options.emit('update:name', name)
 		saveQuestionProperty('name', name)
@@ -247,10 +327,6 @@ export function useQuestion(props: QuestionPropsLike, options: UseQuestionOption
 		options.emit('clone')
 	}
 
-	const onKeydownEnter = (event: KeyboardEvent): void => {
-		options.emit('keydown', event)
-	}
-
 	const focus = (): void => {
 		const raw = options.rootElement?.value
 		const element = (raw && '$el' in raw ? raw.$el : raw) as
@@ -276,13 +352,42 @@ export function useQuestion(props: QuestionPropsLike, options: UseQuestionOption
 		return shuffled
 	}
 
+	const queuedValues = new Map<string, unknown>()
+	const savingKeys = new Set<string>()
+
 	/**
-	 * Persist a single question field to the backend.
+	 * Persist a single question field to the backend once its earlier change and the earlier requests of the question are done; of the values queued meanwhile only the latest is saved.
 	 *
 	 * @param key Question property name.
 	 * @param value Question property value.
 	 */
-	async function saveQuestionProperty(
+	async function saveQuestionProperty(key: string, value: unknown): Promise<void> {
+		queuedValues.set(key, value)
+		if (savingKeys.has(key)) {
+			return
+		}
+		savingKeys.add(key)
+		try {
+			while (queuedValues.has(key)) {
+				const queuedValue = queuedValues.get(key)
+				queuedValues.delete(key)
+				await queueQuestionRequest([props.id], () =>
+					patchQuestionProperty(key, queuedValue),
+				)
+			}
+		} finally {
+			savingKeys.delete(key)
+		}
+	}
+
+	/**
+	 * Persist a single question field to the backend.
+	 * Extra settings the server adjusted replace the local ones, unless these changed in the meantime.
+	 *
+	 * @param key Question property name.
+	 * @param value Question property value.
+	 */
+	async function patchQuestionProperty(
 		key: string,
 		value:
 			| string
@@ -293,22 +398,38 @@ export function useQuestion(props: QuestionPropsLike, options: UseQuestionOption
 			| null
 			| unknown,
 	): Promise<void> {
+		const url = generateOcsUrl(
+			'apps/forms/api/v3/forms/{id}/questions/{questionId}',
+			{
+				id: props.formId,
+				questionId: props.id,
+			},
+		)
 		try {
-			await axios.patch(
-				generateOcsUrl(
-					'apps/forms/api/v3/forms/{id}/questions/{questionId}',
-					{
-						id: props.formId,
-						questionId: props.id,
-					},
-				),
-				{
-					keyValuePairs: {
-						[key]: value,
-					},
+			const response = await axios.patch(url, {
+				keyValuePairs: {
+					[key]: value,
 				},
-			)
+			})
 			emitEvent('forms:last-updated:set', props.formId)
+			if (
+				String(response.headers['x-forms-adjusted'] ?? '').includes(
+					'removed-jumps',
+				)
+			) {
+				const question = await axios
+					.get(url)
+					.then((reply) => OcsResponse2Data<FormsQuestion>(reply))
+					.catch((error) => {
+						logger.error('Error while loading the adjusted question', {
+							error,
+						})
+						return null
+					})
+				if (question && toRaw(props.extraSettings) === value) {
+					options.emit('update:extraSettings', question.extraSettings)
+				}
+			}
 		} catch (error) {
 			logger.error('Error while saving question', { error })
 			showError(t('forms', 'Error while saving question'))
@@ -330,6 +451,7 @@ export function useQuestion(props: QuestionPropsLike, options: UseQuestionOption
 
 	return {
 		errorMessage,
+		jumps,
 		questionProps,
 		titleId,
 		descriptionId,
@@ -347,7 +469,6 @@ export function useQuestion(props: QuestionPropsLike, options: UseQuestionOption
 		onValuesChange,
 		onDelete,
 		onClone,
-		onKeydownEnter,
 		focus,
 		shuffleArray,
 		saveQuestionProperty,

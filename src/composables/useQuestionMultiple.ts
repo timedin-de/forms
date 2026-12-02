@@ -5,7 +5,8 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import type { Ref } from 'vue'
-import type { FormsOption } from '../types/Entities.d.ts'
+import type { AnswerTypeConfig } from '../models/AnswerTypes.ts'
+import type { FormsOption, FormsQuestion } from '../types/Entities.d.ts'
 
 import axios from '@nextcloud/axios'
 import { showError } from '@nextcloud/dialogs'
@@ -15,8 +16,10 @@ import { generateOcsUrl } from '@nextcloud/router'
 import debounce from 'debounce'
 import { computed, nextTick, ref, watch } from 'vue'
 import { INPUT_DEBOUNCE_MS, OptionType } from '../models/Constants.ts'
+import { getJumps, isJumpOf } from '../utils/Jumps.ts'
 import logger from '../utils/Logger.ts'
 import OcsResponse2Data from '../utils/OcsResponse2Data.ts'
+import { queueQuestionRequest } from './useQuestion.ts'
 
 export const QUESTION_MULTIPLE_EMITS = ['update:options']
 
@@ -31,15 +34,10 @@ interface UseQuestionMultipleOptions {
 	isLoading?: Ref<boolean>
 }
 
-interface AnswerTypeLike {
-	validate: (ctx: unknown) => boolean
-	[key: string]: unknown
-}
-
 export interface QuestionMultiplePropsLike {
 	options: FormsOption[]
 	values?: unknown[] | Record<string, unknown> | null
-	answerType?: AnswerTypeLike | Record<string, unknown>
+	answerType?: AnswerTypeConfig
 	readOnly?: boolean
 	extraSettings?: Record<string, unknown> | null
 	formId?: number | null
@@ -64,13 +62,7 @@ export function useQuestionMultiple(
 	})
 
 	const contentValid = computed(() => {
-		if (
-			props.answerType
-			&& typeof (props.answerType as AnswerTypeLike).validate === 'function'
-		) {
-			return (props.answerType as AnswerTypeLike).validate(props)
-		}
-		return true
+		return props.answerType?.validate?.(props as FormsQuestion) ?? true
 	})
 
 	const isLastEmpty = computed(() => {
@@ -335,8 +327,8 @@ export function useQuestionMultiple(
 		const optionIndex = props.options.findIndex((opt) => opt.id === option.id)
 
 		if (!option.local) {
-			axios
-				.delete(
+			queueQuestionRequest([props.id], () =>
+				axios.delete(
 					generateOcsUrl(
 						'apps/forms/api/v3/forms/{id}/questions/{questionId}/options/{optionId}',
 						{
@@ -345,7 +337,20 @@ export function useQuestionMultiple(
 							optionId: option.id,
 						},
 					),
-				)
+				),
+			)
+				.then(() => {
+					const goTo = getJumps(props.extraSettings)
+					const kept = goTo.filter(
+						(jump) => !isJumpOf(jump, { optionId: option.id }),
+					)
+					if (kept.length !== goTo.length) {
+						options.emit('update:extraSettings', {
+							...props.extraSettings,
+							goTo: kept,
+						})
+					}
+				})
 				.catch((error) => {
 					logger.error('Error while deleting an option', {
 						error,

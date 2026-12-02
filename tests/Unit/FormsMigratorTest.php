@@ -11,6 +11,7 @@ namespace OCA\Forms\Tests\Unit;
 use OCA\Forms\Db\AnswerMapper;
 use OCA\Forms\Db\Form;
 use OCA\Forms\Db\FormMapper;
+use OCA\Forms\Db\Option;
 use OCA\Forms\Db\OptionMapper;
 use OCA\Forms\Db\QuestionMapper;
 use OCA\Forms\Db\SubmissionMapper;
@@ -82,6 +83,7 @@ class FormsMigratorTest extends TestCase {
       "showToAllUsers": false
     },
     "expires": 0,
+    "opens": 0,
 	"state": 0,
 	"lockedBy": null,
 	"lockedUntil": null,
@@ -108,6 +110,7 @@ class FormsMigratorTest extends TestCase {
         "extraSettings": {},
         "options": [
           {
+            "id": 35,
             "text": "ans1"
           }
         ]
@@ -242,18 +245,35 @@ JSON
 	}
 
 	public static function dataImport() {
+		$base = '[{"title":"Link","description":"","created":1646251830,"access":{"permitAllUsers":false,"showToAllUsers":false},"expires":0,"state":0,"lockedBy":null,"lockedUntil":null,"maxSubmissions":null,"isAnonymous":false,"submitMultiple":false,"allowEditSubmissions":false,"showExpiration":false,"lastUpdated":123456789,"confirmationEmailEnabled":true,"confirmationEmailSubject":"Thanks","confirmationEmailBody":"Body","confirmationEmailQuestionId":null,"allowComments":false,"questions":[{"id":14,"order":2,"type":"multiple","isRequired":false,"text":"checkbox","description":"huhu","extraSettings":{},"options":[{"text":"ans1"}]}],"submissions":[{"userId":"anyUser@localhost","timestamp":1651354059,"answers":[{"questionId":14,"text":"ans1"}]}]}]';
+		$withOpeningDate = json_decode($base, true);
+		$withOpeningDate[0]['opens'] = 1700000000;
+		$withOpeningDateAfterExpiration = json_decode($base, true);
+		$withOpeningDateAfterExpiration[0]['opens'] = 1700003600;
+		$withOpeningDateAfterExpiration[0]['expires'] = 1700000000;
+
 		return [
 			'exactlyOneOfEach' => [
-				'inputJson' => '[{"title":"Link","description":"","created":1646251830,"access":{"permitAllUsers":false,"showToAllUsers":false},"expires":0,"state":0,"lockedBy":null,"lockedUntil":null,"maxSubmissions":null,"isAnonymous":false,"submitMultiple":false,"allowEditSubmissions":false,"showExpiration":false,"lastUpdated":123456789,"confirmationEmailEnabled":true,"confirmationEmailSubject":"Thanks","confirmationEmailBody":"Body","confirmationEmailQuestionId":null,"allowComments":false,"questions":[{"id":14,"order":2,"type":"multiple","isRequired":false,"text":"checkbox","description":"huhu","extraSettings":{},"options":[{"text":"ans1"}]}],"submissions":[{"userId":"anyUser@localhost","timestamp":1651354059,"answers":[{"questionId":14,"text":"ans1"}]}]}]'
-			]
+				'inputJson' => $base,
+				'expectedOpens' => 0,
+			],
+			'withOpeningDate' => [
+				'inputJson' => json_encode($withOpeningDate),
+				'expectedOpens' => 1700000000,
+			],
+			'withOpeningDateAfterExpiration' => [
+				'inputJson' => json_encode($withOpeningDateAfterExpiration),
+				'expectedOpens' => 0,
+			],
 		];
 	}
 
 	/**
 	 * @param string $inputJson JsonString to input
+	 * @param int $expectedOpens Opening date the imported form is expected to have
 	 */
 	#[DataProvider('dataImport')]
-	public function testImport(string $inputJson) {
+	public function testImport(string $inputJson, int $expectedOpens) {
 		$user = $this->createMock(IUser::class);
 		$importSource = $this->createMock(IImportSource::class);
 		$output = $this->createMock(OutputInterface::class);
@@ -276,7 +296,8 @@ JSON
 
 		$this->formMapper->expects($this->once())
 			->method('insert')
-			->willReturnCallback(function (Form $form) {
+			->willReturnCallback(function (Form $form) use ($expectedOpens) {
+				$this->assertSame($expectedOpens, $form->getOpens());
 				$this->assertTrue($form->getConfirmationEmailEnabled());
 				$this->assertSame('Thanks', $form->getConfirmationEmailSubject());
 				$this->assertSame('Body', $form->getConfirmationEmailBody());
@@ -288,6 +309,171 @@ JSON
 		$this->answerMapper->expects($this->once())->method('insert');
 
 		$this->formsMigrator->import($user, $importSource, $output);
+	}
+
+	public function testImportSkipsAnswersOfQuestionsNotExported(): void {
+		$inputJson = '[{"title":"Link","description":"","created":1646251830,"access":{"permitAllUsers":false,"showToAllUsers":false},"expires":0,"state":0,"isAnonymous":false,"submitMultiple":false,"allowEditSubmissions":false,"showExpiration":false,"lastUpdated":123456789,'
+			. '"questions":[{"id":14,"order":1,"type":"short","isRequired":false,"text":"Name?","description":"","extraSettings":{},"options":[]}],'
+			. '"submissions":[{"userId":"anyUser@localhost","timestamp":1651354059,"answers":[{"questionId":14,"text":"Ann"},{"questionId":13,"text":"Answer of a deleted question"}]}]}]';
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('someUser');
+		$importSource = $this->createMock(IImportSource::class);
+		$importSource->method('getMigratorVersion')->willReturn(1);
+		$importSource->method('getFileContents')->willReturn($inputJson);
+		$this->questionMapper->method('insert')->willReturnCallback(function ($question) {
+			$question->setId(100);
+			return $question;
+		});
+
+		$this->answerMapper->expects($this->once())
+			->method('insert')
+			->willReturnCallback(function ($answer) {
+				$this->assertSame(100, $answer->getQuestionId());
+				return $answer;
+			});
+
+		$this->formsMigrator->import($user, $importSource, $this->createMock(OutputInterface::class));
+	}
+
+	public static function dataImportMapsOptionsOfGridAndRankingQuestions(): array {
+		return [
+			'current archive' => [
+				'options' => [
+					['id' => 11, 'order' => 1, 'text' => 'Row', 'optionType' => 'row'],
+					['id' => 12, 'order' => 1, 'text' => 'Yes', 'optionType' => 'column'],
+					['id' => 13, 'order' => 2, 'text' => 'No', 'optionType' => 'column'],
+				],
+				'rankingOptions' => [
+					['id' => 21, 'order' => 1, 'text' => 'A', 'optionType' => 'choice'],
+					['id' => 22, 'order' => 2, 'text' => 'B', 'optionType' => 'choice'],
+				],
+				'expectedOptions' => [[1, 'row'], [1, 'column'], [2, 'column'], [1, 'choice'], [2, 'choice']],
+				'expectedAnswers' => ['{"500":501}', '{"500":[501,502]}', '{"500":{"501":12,"502":"13"}}', '[504,503]'],
+			],
+			'archive without option ids, order and type' => [
+				'options' => [['text' => 'Row'], ['text' => 'Yes'], ['text' => 'No']],
+				'rankingOptions' => [['text' => 'A'], ['text' => 'B']],
+				'expectedOptions' => [[null, null], [null, null], [null, null], [null, null], [null, null]],
+				'expectedAnswers' => ['{"11":12}', '{"11":[12,13]}', '{"11":{"12":12,"13":"13"}}', '[22,21]'],
+			],
+		];
+	}
+
+	/**
+	 * @param list<array<string, mixed>> $options exported options of the grid question
+	 * @param list<array<string, mixed>> $rankingOptions exported options of the ranking question
+	 * @param list<array{0: ?int, 1: ?string}> $expectedOptions order and type of each imported option
+	 * @param list<string> $expectedAnswers texts of the imported answers
+	 */
+	#[DataProvider('dataImportMapsOptionsOfGridAndRankingQuestions')]
+	public function testImportMapsOptionsOfGridAndRankingQuestions(array $options, array $rankingOptions, array $expectedOptions, array $expectedAnswers): void {
+		$question = ['isRequired' => false, 'description' => '', 'extraSettings' => []];
+		$formData = [[
+			'title' => 'Grid', 'description' => '', 'access' => ['permitAllUsers' => false, 'showToAllUsers' => false], 'expires' => 0,
+			'isAnonymous' => false, 'submitMultiple' => false, 'allowEditSubmissions' => false, 'showExpiration' => false,
+			'questions' => [
+				$question + ['id' => 1, 'order' => 1, 'type' => 'grid', 'text' => 'Grid', 'options' => $options],
+				$question + ['id' => 2, 'order' => 2, 'type' => 'ranking', 'text' => 'Ranking', 'options' => $rankingOptions],
+			],
+			'submissions' => [[
+				'userId' => 'anyUser@localhost', 'timestamp' => 1651354059,
+				'answers' => [
+					['questionId' => 1, 'text' => '{"11":12}'],
+					['questionId' => 1, 'text' => '{"11":[12,13]}'],
+					['questionId' => 1, 'text' => '{"11":{"12":12,"13":"13"}}'],
+					['questionId' => 2, 'text' => '[22,21]'],
+				],
+			]],
+		]];
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('someUser');
+		$importSource = $this->createMock(IImportSource::class);
+		$importSource->method('getMigratorVersion')->willReturn(1);
+		$importSource->method('getFileContents')->willReturn(json_encode($formData));
+		$questionId = 100;
+		$this->questionMapper->method('insert')->willReturnCallback(function ($question) use (&$questionId) {
+			$question->setId($questionId++);
+			return $question;
+		});
+		$optionId = 500;
+		$insertedOptions = [];
+		$this->optionMapper->method('insert')->willReturnCallback(function (Option $option) use (&$optionId, &$insertedOptions) {
+			$option->setId($optionId++);
+			$insertedOptions[] = [$option->getOrder(), $option->getOptionType()];
+			return $option;
+		});
+		$insertedAnswers = [];
+		$this->answerMapper->method('insert')->willReturnCallback(function ($answer) use (&$insertedAnswers) {
+			$insertedAnswers[] = $answer->getText();
+			return $answer;
+		});
+
+		$this->formsMigrator->import($user, $importSource, $this->createMock(OutputInterface::class));
+
+		$this->assertSame($expectedOptions, $insertedOptions);
+		$this->assertSame($expectedAnswers, $insertedAnswers);
+	}
+
+	public function testImportMapsJumps(): void {
+		$inputJson = '[{"title":"Link","description":"","created":1646251830,"access":{"permitAllUsers":false,"showToAllUsers":false},"expires":0,"state":0,"isAnonymous":false,"submitMultiple":false,"allowEditSubmissions":false,"showExpiration":false,"lastUpdated":123456789,'
+			. '"questions":[{"id":14,"order":1,"type":"multiple_unique","isRequired":false,"text":"Pet?","description":"","extraSettings":{"goTo":[{"optionId":35,"target":15},{"optionId":36,"target":15}],"next":"submit"},"options":[{"id":35,"text":"Yes"},{"text":"No"}]},'
+			. '{"id":15,"order":2,"type":"short","isRequired":false,"text":"Which?","description":"","extraSettings":{},"options":[]}],'
+			. '"submissions":[]}]';
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('someUser');
+		$importSource = $this->createMock(IImportSource::class);
+		$importSource->method('getMigratorVersion')->willReturn(1);
+		$importSource->method('getFileContents')->willReturn($inputJson);
+		$questionIds = [100, 101];
+		$this->questionMapper->method('insert')->willReturnCallback(function ($question) use (&$questionIds) {
+			$question->setId(array_shift($questionIds));
+			return $question;
+		});
+		$optionIds = [500, 501];
+		$this->optionMapper->method('insert')->willReturnCallback(function ($option) use (&$optionIds) {
+			$option->setId(array_shift($optionIds));
+			return $option;
+		});
+
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn ($question) => $question->getId() === 100
+				&& $question->getExtraSettings() === ['goTo' => [['optionId' => 500, 'target' => 101]]]));
+
+		$this->formsMigrator->import($user, $importSource, $this->createMock(OutputInterface::class));
+	}
+
+	public function testImportDropsJumpsForOptionsOfOtherQuestions(): void {
+		$inputJson = '[{"title":"Link","description":"","created":1646251830,"access":{"permitAllUsers":false,"showToAllUsers":false},"expires":0,"state":0,"isAnonymous":false,"submitMultiple":false,"allowEditSubmissions":false,"showExpiration":false,"lastUpdated":123456789,'
+			. '"questions":[{"id":14,"order":1,"type":"multiple_unique","isRequired":false,"text":"Pet?","description":"","extraSettings":{"goTo":[{"optionId":35,"target":"submit"},{"optionId":36,"target":"submit"}]},"options":[{"id":35,"text":"Yes"}]},'
+			. '{"id":15,"order":2,"type":"multiple_unique","isRequired":false,"text":"Which?","description":"","extraSettings":{},"options":[{"id":36,"text":"Cat"}]}],'
+			. '"submissions":[]}]';
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('someUser');
+		$importSource = $this->createMock(IImportSource::class);
+		$importSource->method('getMigratorVersion')->willReturn(1);
+		$importSource->method('getFileContents')->willReturn($inputJson);
+		$questionIds = [100, 101];
+		$this->questionMapper->method('insert')->willReturnCallback(function ($question) use (&$questionIds) {
+			$question->setId(array_shift($questionIds));
+			return $question;
+		});
+		$optionIds = [500, 501];
+		$this->optionMapper->method('insert')->willReturnCallback(function ($option) use (&$optionIds) {
+			$option->setId(array_shift($optionIds));
+			return $option;
+		});
+
+		$this->questionMapper->expects($this->once())
+			->method('update')
+			->with($this->callback(fn ($question) => $question->getId() === 100
+				&& $question->getExtraSettings() === ['goTo' => [['optionId' => 500, 'target' => 'submit']]]));
+
+		$this->formsMigrator->import($user, $importSource, $this->createMock(OutputInterface::class));
 	}
 
 	public function testImport_NoVersion() {

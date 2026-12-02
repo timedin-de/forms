@@ -5,6 +5,7 @@
 
 <template>
 	<Question
+		ref="rootElement"
 		v-bind="questionProps"
 		:titlePlaceholder="answerType.titlePlaceholder"
 		:warningInvalid="answerType.warningInvalid"
@@ -39,6 +40,7 @@
 					type="multiselect"
 					:modelValue="maxFileSizeUnit"
 					:options="availableUnits"
+					:aria-label-combobox="t('forms', 'File size unit')"
 					required
 					:clearable="false"
 					:searchable="false"
@@ -68,6 +70,7 @@
 				<NcActionInput
 					key="allowed-file-extensions-multiselect"
 					:label="t('forms', 'Custom file extensions')"
+					:aria-label-combobox="t('forms', 'Custom file extensions')"
 					type="multiselect"
 					multiple
 					taggable
@@ -110,15 +113,17 @@
 					<div
 						class="question__input-wrapper"
 						role="group"
-						:aria-labelledby="titleId"
-						:aria-describedby="description ? descriptionId : undefined"
+						:aria-labelledby="readOnly ? titleId : undefined"
+						:aria-describedby="
+							readOnly && description ? descriptionId : undefined
+						"
 						:aria-errormessage="hasError ? errorId : undefined"
 						:aria-invalid="hasError ? 'true' : undefined">
 						<label>
 							{{ t('forms', 'Add new file as answer') }}
 							<input
 								ref="fileInput"
-								class="hidden-visually"
+								class="question__file-input"
 								type="file"
 								:required="isRequired && values.length === 0"
 								:disabled="!readOnly"
@@ -131,6 +136,8 @@
 								@input="onFileInput" />
 						</label>
 						<NcButton
+							class="question__upload-button"
+							:aria-label="uploadButtonLabel"
 							:disabled="
 								!readOnly || values.length >= maxAllowedFilesCount
 							"
@@ -164,7 +171,7 @@ import axios from '@nextcloud/axios'
 import { showError } from '@nextcloud/dialogs'
 import { formatFileSize } from '@nextcloud/files'
 import { loadState } from '@nextcloud/initial-state'
-import { t } from '@nextcloud/l10n'
+import { n, t } from '@nextcloud/l10n'
 import { generateOcsUrl } from '@nextcloud/router'
 import { computed, defineComponent, onMounted, ref } from 'vue'
 import NcActionButton from '@nextcloud/vue/components/NcActionButton'
@@ -235,7 +242,8 @@ export default defineComponent({
 	emits: [...QUESTION_EMITS, 'update:values'],
 
 	setup(props, { emit }) {
-		const question = useQuestion(props, { emit })
+		const rootElement = ref<{ $el?: HTMLElement } | null>(null)
+		const question = useQuestion(props, { emit, rootElement })
 		const values = computed<UploadedFileValue[]>(() => {
 			return props.values as UploadedFileValue[]
 		})
@@ -262,6 +270,15 @@ export default defineComponent({
 
 		const maxAllowedFilesCount = computed<number>(() => {
 			return extraSettings.value.maxAllowedFilesCount ?? 1
+		})
+
+		const uploadButtonLabel = computed<string>(() => {
+			return n(
+				'forms',
+				'Upload a file',
+				'Upload files',
+				maxAllowedFilesCount.value,
+			)
 		})
 
 		const allowedFileExtensions = computed<string[]>(() => {
@@ -373,28 +390,35 @@ export default defineComponent({
 				})
 			} catch (error) {
 				logger.error('Error while submitting the form', { error })
-				showError(
-					t(
-						'forms',
-						'There was an error during submitting the file: {message}.',
-						{
-							message:
-								(
-									error as {
-										response?: {
-											data?: {
-												ocs?: {
-													meta?: {
-														message?: string
-													}
-												}
-											}
-										}
-									}
-								).response?.data?.ocs?.meta?.message ?? '',
-						},
-					),
-				)
+				const errorResponse = (
+					error as {
+						response?: {
+							status?: number
+							data?: { ocs?: { meta?: { message?: string } } }
+						}
+					}
+				).response
+				const message = errorResponse?.data?.ocs?.meta?.message
+				if (errorResponse?.status === 429) {
+					showError(
+						t(
+							'forms',
+							'Too many submissions. Please wait a minute and try again.',
+						),
+					)
+				} else if (message) {
+					showError(
+						t(
+							'forms',
+							'There was an error during submitting the file: {message}.',
+							{ message },
+						),
+					)
+				} else {
+					showError(
+						t('forms', 'There was an error during submitting the file.'),
+					)
+				}
 
 				return
 			} finally {
@@ -510,6 +534,7 @@ export default defineComponent({
 
 		return {
 			...question,
+			rootElement,
 			values,
 			IconChevronLeft,
 			IconDelete,
@@ -527,6 +552,7 @@ export default defineComponent({
 			availableUnits,
 			uploadedFiles,
 			maxAllowedFilesCount,
+			uploadButtonLabel,
 			allowedFileExtensions,
 			allowedFileTypes,
 			allowedFileTypesLabel,
@@ -578,12 +604,20 @@ export default defineComponent({
 		height: var(--default-clickable-area);
 		width: 100%;
 		max-width: 300px;
+		position: relative;
 
 		label {
 			color: var(--color-text-maxcontrast);
 
 			&:has(input:disabled) {
 				cursor: default;
+			}
+
+			&:has(input:enabled)::after {
+				content: '';
+				position: absolute;
+				inset: 0;
+				cursor: pointer;
 			}
 		}
 
@@ -597,6 +631,21 @@ export default defineComponent({
 				)
 				0;
 		}
+	}
+
+	&__upload-button {
+		position: relative;
+		z-index: 1;
+	}
+
+	&__file-input {
+		height: 1px;
+		inset-block-start: 0;
+		inset-inline-start: 0;
+		opacity: 0 !important;
+		pointer-events: none;
+		position: absolute;
+		width: 1px;
 	}
 }
 </style>

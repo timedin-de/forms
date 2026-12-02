@@ -103,6 +103,7 @@
                     "created",
                     "access",
                     "expires",
+                    "opens",
                     "fileFormat",
                     "fileId",
                     "isAnonymous",
@@ -151,6 +152,10 @@
                         "$ref": "#/components/schemas/Access"
                     },
                     "expires": {
+                        "type": "integer",
+                        "format": "int64"
+                    },
+                    "opens": {
                         "type": "integer",
                         "format": "int64"
                     },
@@ -345,6 +350,7 @@
                     "hash",
                     "title",
                     "expires",
+                    "opens",
                     "permissions",
                     "partial",
                     "state",
@@ -364,6 +370,10 @@
                         "type": "string"
                     },
                     "expires": {
+                        "type": "integer",
+                        "format": "int64"
+                    },
+                    "opens": {
                         "type": "integer",
                         "format": "int64"
                     },
@@ -520,6 +530,35 @@
                     "dateRange": {
                         "type": "boolean"
                     },
+                    "goTo": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": [
+                                "target"
+                            ],
+                            "properties": {
+                                "optionId": {
+                                    "type": "integer",
+                                    "format": "int64"
+                                },
+                                "other": {
+                                    "type": "boolean"
+                                },
+                                "target": {
+                                    "oneOf": [
+                                        {
+                                            "type": "integer",
+                                            "format": "int64"
+                                        },
+                                        {
+                                            "type": "string"
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    },
                     "maxAllowedFilesCount": {
                         "type": "integer",
                         "format": "int64"
@@ -527,6 +566,17 @@
                     "maxFileSize": {
                         "type": "integer",
                         "format": "int64"
+                    },
+                    "next": {
+                        "oneOf": [
+                            {
+                                "type": "integer",
+                                "format": "int64"
+                            },
+                            {
+                                "type": "string"
+                            }
+                        ]
                     },
                     "optionsHighest": {
                         "type": "integer",
@@ -565,6 +615,14 @@
                             1
                         ]
                     },
+                    "ratingIcon": {
+                        "type": "string",
+                        "enum": [
+                            "star",
+                            "heart",
+                            "thumb"
+                        ]
+                    },
                     "shuffleOptions": {
                         "type": "boolean"
                     },
@@ -588,12 +646,37 @@
                     }
                 }
             },
-            "QuestionGridCellType": {
+            "QuestionOrder": {
+                "type": "object",
+                "required": [
+                    "order"
+                ],
+                "properties": {
+                    "order": {
+                        "type": "integer",
+                        "format": "int64"
+                    },
+                    "extraSettings": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/QuestionExtraSettings"
+                            },
+                            {
+                                "type": "object",
+                                "additionalProperties": true
+                            }
+                        ]
+                    }
+                }
+            },
+            "QuestionSubtype": {
                 "type": "string",
                 "enum": [
                     "checkbox",
                     "number",
-                    "radio"
+                    "radio",
+                    "rating",
+                    "promoter"
                 ]
             },
             "QuestionType": {
@@ -608,7 +691,10 @@
                     "long",
                     "file",
                     "datetime",
-                    "grid"
+                    "grid",
+                    "linearscale",
+                    "color",
+                    "ranking"
                 ]
             },
             "Share": {
@@ -885,6 +971,21 @@
                                         "nullable": true,
                                         "default": null,
                                         "description": "(optional) Id of the form that should be cloned"
+                                    },
+                                    "import": {
+                                        "type": "boolean",
+                                        "nullable": true,
+                                        "default": false,
+                                        "description": "(optional) If it should import the form from post body"
+                                    },
+                                    "formData": {
+                                        "type": "object",
+                                        "nullable": true,
+                                        "default": {},
+                                        "description": "(optional) The formdata to import",
+                                        "additionalProperties": {
+                                            "type": "object"
+                                        }
                                     }
                                 }
                             }
@@ -936,6 +1037,34 @@
                     },
                     "403": {
                         "description": "The user is not allowed to create forms",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": [
+                                        "ocs"
+                                    ],
+                                    "properties": {
+                                        "ocs": {
+                                            "type": "object",
+                                            "required": [
+                                                "meta",
+                                                "data"
+                                            ],
+                                            "properties": {
+                                                "meta": {
+                                                    "$ref": "#/components/schemas/OCSMeta"
+                                                },
+                                                "data": {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid option data: unknown properties",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -1018,6 +1147,16 @@
                         }
                     },
                     {
+                        "name": "export",
+                        "in": "query",
+                        "description": "if the form should get exported",
+                        "schema": {
+                            "type": "boolean",
+                            "nullable": true,
+                            "default": false
+                        }
+                    },
+                    {
                         "name": "OCS-APIRequest",
                         "in": "header",
                         "description": "Required to be true for the API request to pass",
@@ -1034,27 +1173,35 @@
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "type": "object",
-                                    "required": [
-                                        "ocs"
-                                    ],
-                                    "properties": {
-                                        "ocs": {
+                                    "anyOf": [
+                                        {
                                             "type": "object",
                                             "required": [
-                                                "meta",
-                                                "data"
+                                                "ocs"
                                             ],
                                             "properties": {
-                                                "meta": {
-                                                    "$ref": "#/components/schemas/OCSMeta"
-                                                },
-                                                "data": {
-                                                    "$ref": "#/components/schemas/Form"
+                                                "ocs": {
+                                                    "type": "object",
+                                                    "required": [
+                                                        "meta",
+                                                        "data"
+                                                    ],
+                                                    "properties": {
+                                                        "meta": {
+                                                            "$ref": "#/components/schemas/OCSMeta"
+                                                        },
+                                                        "data": {
+                                                            "$ref": "#/components/schemas/Form"
+                                                        }
+                                                    }
                                                 }
                                             }
+                                        },
+                                        {
+                                            "type": "string",
+                                            "format": "binary"
                                         }
-                                    }
+                                    ]
                                 }
                             }
                         }
@@ -1665,7 +1812,7 @@
             "post": {
                 "operationId": "api-new-question",
                 "summary": "Add a new question",
-                "description": "This endpoint allows CORS requests",
+                "description": "A clone loses its jumps to itself or to an earlier question, and the header `X-Forms-Adjusted` then holds `removed-jumps` with its id\nThis endpoint allows CORS requests",
                 "tags": [
                     "api"
                 ],
@@ -1687,7 +1834,7 @@
                                         "description": "the new question type"
                                     },
                                     "subtype": {
-                                        "$ref": "#/components/schemas/QuestionGridCellType",
+                                        "$ref": "#/components/schemas/QuestionSubtype",
                                         "default": null,
                                         "description": "the new question subtype"
                                     },
@@ -1740,6 +1887,18 @@
                 "responses": {
                     "201": {
                         "description": "the created question",
+                        "headers": {
+                            "X-Forms-Adjusted": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "Access-Control-Expose-Headers": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -1885,7 +2044,7 @@
             "patch": {
                 "operationId": "api-reorder-questions",
                 "summary": "Updates the Order of all Questions of a Form",
-                "description": "This endpoint allows CORS requests",
+                "description": "Jumps that would go to the question itself or to an earlier question are removed: the new extra settings of these questions are returned, and the header `X-Forms-Adjusted` holds `removed-jumps` with their ids, or alone for more than 100 questions\nThis endpoint allows CORS requests",
                 "tags": [
                     "api"
                 ],
@@ -1941,7 +2100,19 @@
                 ],
                 "responses": {
                     "200": {
-                        "description": "the question ids of the given form in the new order",
+                        "description": "the question ids of the given form in the new order, with the new extra settings of the questions whose jumps were removed",
+                        "headers": {
+                            "X-Forms-Adjusted": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "Access-Control-Expose-Headers": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -1963,7 +2134,7 @@
                                                 "data": {
                                                     "type": "object",
                                                     "additionalProperties": {
-                                                        "$ref": "#/components/schemas/Order"
+                                                        "$ref": "#/components/schemas/QuestionOrder"
                                                     }
                                                 }
                                             }
@@ -1974,7 +2145,7 @@
                         }
                     },
                     "400": {
-                        "description": "One question has already been marked as deleted",
+                        "description": "Question doesn't belong to given Form",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -2281,7 +2452,7 @@
             "patch": {
                 "operationId": "api-update-question",
                 "summary": "Writes the given key-value pairs into Database Key `order` should only be changed by reorderQuestions() and is not allowed here",
-                "description": "This endpoint allows CORS requests",
+                "description": "Jumps to the question itself or to an earlier question are removed before saving, and the header `X-Forms-Adjusted` then holds `removed-jumps` with the id of the question. Jumps for options that are not options of the question are removed as well, with the same header. Jumps to questions of other forms are rejected as invalid `extraSettings`.\nThis endpoint allows CORS requests",
                 "tags": [
                     "api"
                 ],
@@ -2347,6 +2518,18 @@
                 "responses": {
                     "200": {
                         "description": "the id of the updated question",
+                        "headers": {
+                            "X-Forms-Adjusted": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "Access-Control-Expose-Headers": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -2789,7 +2972,7 @@
                         }
                     },
                     "400": {
-                        "description": "This question is not part ot the given form",
+                        "description": "Invalid option type for this question",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -3350,7 +3533,7 @@
             "delete": {
                 "operationId": "api-delete-option",
                 "summary": "Delete an option",
-                "description": "Returns the id of the deleted option\nThis endpoint allows CORS requests",
+                "description": "The jumps of the question for this option are removed as well, and the header `X-Forms-Adjusted` then holds `removed-jumps` with the id of the question.\nReturns the id of the deleted option\nThis endpoint allows CORS requests",
                 "tags": [
                     "api"
                 ],
@@ -3404,6 +3587,18 @@
                 "responses": {
                     "200": {
                         "description": "the id of the deleted option",
+                        "headers": {
+                            "X-Forms-Adjusted": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            },
+                            "Access-Control-Expose-Headers": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": {

@@ -22,6 +22,7 @@ use OCA\Forms\Db\SubmissionMapper;
 use OCA\Forms\Db\UploadedFileMapper;
 use OCA\Forms\Service\FormsService;
 use OCA\Forms\Service\SubmissionService;
+use OCA\Forms\Tests\Unit\UserFolderMockTrait;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\Config\IUserConfig;
 use OCP\Files\File;
@@ -37,12 +38,16 @@ use OCP\IUserManager;
 use OCP\IUserSession;
 use OCP\Mail\IEmailValidator;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\IOFactory;
+use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Test\TestCase;
 
 class SubmissionServiceTest extends TestCase {
+	use UserFolderMockTrait;
 
 	private SubmissionService $submissionService;
 	private FormMapper|MockObject $formMapper;
@@ -139,6 +144,16 @@ class SubmissionServiceTest extends TestCase {
 		$submission_2->setUserId('someOtherUser');
 		$submission_2->setTimestamp(1234);
 
+		$question_1 = new Question();
+		$question_1->setId(422);
+		$question_1->setFormId(5);
+		$question_1->setOrder(1);
+
+		$question_2 = new Question();
+		$question_2->setId(423);
+		$question_2->setFormId(5);
+		$question_2->setOrder(2);
+
 		$this->submissionMapper->expects($this->any())
 			->method('findByForm')
 			->willReturnCallback(function ($formId, $userId = null) use ($submission_1, $submission_2) {
@@ -150,11 +165,18 @@ class SubmissionServiceTest extends TestCase {
 			});
 
 		$this->answerMapper->expects($this->any())
-			->method('findBySubmission')
-			->willReturnMap([
-				[42, [$answer_1, $answer_2]],
-				[43, []]
-			]);
+			->method('findBySubmissions')
+			->willReturnCallback(function (array $submissionIds) use ($answer_1, $answer_2) {
+				if (in_array(42, $submissionIds, true)) {
+					return [$answer_1, $answer_2];
+				}
+				return [];
+			});
+
+		$this->questionMapper->expects($this->any())
+			->method('findByForm')
+			->with(5)
+			->willReturn([$question_1, $question_2]);
 
 		$expected = [
 			[
@@ -211,6 +233,16 @@ class SubmissionServiceTest extends TestCase {
 		$answer_2->setQuestionId(423);
 		$answer_2->setText('Just some more Text');
 
+		$question_1 = new Question();
+		$question_1->setId(422);
+		$question_1->setFormId(5);
+		$question_1->setOrder(1);
+
+		$question_2 = new Question();
+		$question_2->setId(423);
+		$question_2->setFormId(5);
+		$question_2->setOrder(2);
+
 		$this->submissionMapper->expects($this->once())
 			->method('findById')
 			->with(42)
@@ -221,6 +253,11 @@ class SubmissionServiceTest extends TestCase {
 			->willReturnMap([
 				[42, [$answer_1, $answer_2]]
 			]);
+
+		$this->questionMapper->expects($this->any())
+			->method('findByForm')
+			->with(5)
+			->willReturn([$question_1, $question_2]);
 
 		$expected = [
 			'id' => 42,
@@ -323,7 +360,7 @@ class SubmissionServiceTest extends TestCase {
 			$pathNode = $folderNode;
 		}
 
-		$userFolder = $this->createMock(Folder::class);
+		$userFolder = $this->createUserFolderMock();
 		$userFolder->expects($this->once())
 			->method('get')
 			->with($path)
@@ -388,8 +425,8 @@ class SubmissionServiceTest extends TestCase {
 				'
 				"Submission ID","User ID","User display name","Timestamp","Question 1","Question 2"
 				"submission_id","user_id","user_display_name","timestamp","question-id-1","question-id-2"
-				"2","user1","User 1","1973-11-29T22:33:09+01:00","Q1A2","Q2A2"
-				"1","user2","User 2","1973-11-29T22:33:09+01:00","Q1A1","Q2A1"
+				"2","user2","User 2","1973-11-29T22:33:09+01:00","Q1A2","Q2A2"
+				"1","user1","User 1","1973-11-29T22:33:09+01:00","Q1A1","Q2A1"
 				'
 			],
 			'checkbox-multi-answers' => [
@@ -443,6 +480,128 @@ class SubmissionServiceTest extends TestCase {
 				"Submission ID","User ID","User display name","Timestamp","Question 1 (Option 2)","Question 1 (Option 3)"
 				"submission_id","user_id","user_display_name","timestamp","question-id-1-2","question-id-1-3"
 				"1","user1","User 1","1973-11-29T22:33:09+01:00","Option 55","Option 56"
+				'
+			],
+			'grid-number-empty-row' => [
+				// Questions
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'Question 1', 'extraSettings' => ['questionType' => 'number'], 'options' => [
+						['id' => 2, 'text' => 'A1', 'optionType' => 'row'],
+						['id' => 3, 'text' => 'A2', 'optionType' => 'row'],
+						['id' => 4, 'text' => 'A3', 'optionType' => 'row'],
+						['id' => 55, 'text' => 'N0', 'optionType' => 'column'],
+						['id' => 56, 'text' => 'N1', 'optionType' => 'column'],
+						['id' => 57, 'text' => 'N2', 'optionType' => 'column'],
+					]],
+					['id' => 9, 'type' => 'short', 'text' => 'Question 2'],
+				],
+				// Array of Submissions incl. Answers
+				[
+					[
+						'id' => 1,
+						'userId' => 'user1',
+						'timestamp' => 123456789,
+						'answers' => [
+							['questionId' => 1, 'text' => '{"2":{"55":2,"57":1},"4":{"56":4}}'],
+							['questionId' => 9, 'text' => 'after'],
+						]
+					],
+				],
+				// Expected CSV-Result
+				'
+				"Submission ID","User ID","User display name","Timestamp","Question 1 (A1 - N0)","Question 1 (A1 - N1)","Question 1 (A1 - N2)","Question 1 (A2 - N0)","Question 1 (A2 - N1)","Question 1 (A2 - N2)","Question 1 (A3 - N0)","Question 1 (A3 - N1)","Question 1 (A3 - N2)","Question 2"
+				"submission_id","user_id","user_display_name","timestamp","question-id-1-2-55","question-id-1-2-56","question-id-1-2-57","question-id-1-3-55","question-id-1-3-56","question-id-1-3-57","question-id-1-4-55","question-id-1-4-56","question-id-1-4-57","question-id-9"
+				"1","user1","User 1","1973-11-29T22:33:09+01:00","2","","1","","","","","4","","after"
+				'
+			],
+			'grid-number-zero' => [
+				// Questions
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'Question 1', 'extraSettings' => ['questionType' => 'number'], 'options' => [
+						['id' => 2, 'text' => 'A1', 'optionType' => 'row'],
+						['id' => 3, 'text' => 'A2', 'optionType' => 'row'],
+						['id' => 4, 'text' => 'A3', 'optionType' => 'row'],
+						['id' => 55, 'text' => 'N0', 'optionType' => 'column'],
+						['id' => 56, 'text' => 'N1', 'optionType' => 'column'],
+						['id' => 57, 'text' => 'N2', 'optionType' => 'column'],
+					]],
+					['id' => 9, 'type' => 'short', 'text' => 'Question 2'],
+				],
+				// Array of Submissions incl. Answers
+				[
+					[
+						'id' => 1,
+						'userId' => 'user1',
+						'timestamp' => 123456789,
+						'answers' => [
+							['questionId' => 1, 'text' => '{"2":{"56":0},"3":{"55":5},"4":{"57":7}}'],
+							['questionId' => 9, 'text' => 'after'],
+						]
+					],
+				],
+				// Expected CSV-Result
+				'
+				"Submission ID","User ID","User display name","Timestamp","Question 1 (A1 - N0)","Question 1 (A1 - N1)","Question 1 (A1 - N2)","Question 1 (A2 - N0)","Question 1 (A2 - N1)","Question 1 (A2 - N2)","Question 1 (A3 - N0)","Question 1 (A3 - N1)","Question 1 (A3 - N2)","Question 2"
+				"submission_id","user_id","user_display_name","timestamp","question-id-1-2-55","question-id-1-2-56","question-id-1-2-57","question-id-1-3-55","question-id-1-3-56","question-id-1-3-57","question-id-1-4-55","question-id-1-4-56","question-id-1-4-57","question-id-9"
+				"1","user1","User 1","1973-11-29T22:33:09+01:00","","0","","5","","","","","7","after"
+				'
+			],
+			'grid-unanswered' => [
+				// Questions
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'Question 1', 'extraSettings' => ['questionType' => 'radio'], 'options' => [
+						['id' => 2, 'text' => 'R1', 'optionType' => 'row'],
+						['id' => 3, 'text' => 'R2', 'optionType' => 'row'],
+						['id' => 4, 'text' => 'R3', 'optionType' => 'row'],
+						['id' => 55, 'text' => 'C1', 'optionType' => 'column'],
+						['id' => 56, 'text' => 'C2', 'optionType' => 'column'],
+					]],
+					['id' => 9, 'type' => 'short', 'text' => 'Question 2'],
+				],
+				// Array of Submissions incl. Answers
+				[
+					[
+						'id' => 1,
+						'userId' => 'user1',
+						'timestamp' => 123456789,
+						'answers' => [
+							['questionId' => 9, 'text' => 'after'],
+						]
+					],
+				],
+				// Expected CSV-Result
+				'
+				"Submission ID","User ID","User display name","Timestamp","Question 1 (R1)","Question 1 (R2)","Question 1 (R3)","Question 2"
+				"submission_id","user_id","user_display_name","timestamp","question-id-1-2","question-id-1-3","question-id-1-4","question-id-9"
+				"1","user1","User 1","1973-11-29T22:33:09+01:00","","","","after"
+				'
+			],
+			'ranking-unanswered-before-another-question' => [
+				// Questions
+				[
+					['id' => 1, 'type' => 'ranking', 'text' => 'Question 1', 'options' => [
+						['id' => 2, 'text' => 'First'],
+						['id' => 3, 'text' => 'Second'],
+						['id' => 4, 'text' => 'Third'],
+					]],
+					['id' => 9, 'type' => 'short', 'text' => 'Question 2'],
+				],
+				// Array of Submissions incl. Answers
+				[
+					[
+						'id' => 1,
+						'userId' => 'user1',
+						'timestamp' => 123456789,
+						'answers' => [
+							['questionId' => 9, 'text' => 'after'],
+						]
+					],
+				],
+				// Expected CSV-Result
+				'
+				"Submission ID","User ID","User display name","Timestamp","Question 1 (First)","Question 1 (Second)","Question 1 (Third)","Question 2"
+				"submission_id","user_id","user_display_name","timestamp","question-id-1-2","question-id-1-3","question-id-1-4","question-id-9"
+				"1","user1","User 1","1973-11-29T22:33:09+01:00","","","","after"
 				'
 			],
 			'file-multi-answers' => [
@@ -656,13 +815,20 @@ file2.txt"
 			// CSV is always escaped and kept as string, even for pure numbers.
 			'csv-number' => ['csv', '3', DataType::TYPE_STRING, '3'],
 			'csv-formula' => ['csv', '=danger', DataType::TYPE_STRING, "'=danger"],
+			// Typed values (numbers, dates, times) keep their numeric type for
+			// spreadsheet formats but fall back to their text form for CSV.
+			'typed-number-xlsx' => ['xlsx', ['typedValue' => 3.5, 'numberFormat' => null, 'stringValue' => '3.5'], DataType::TYPE_NUMERIC, 3.5],
+			'typed-number-ods' => ['ods', ['typedValue' => 3.5, 'numberFormat' => null, 'stringValue' => '3.5'], DataType::TYPE_NUMERIC, 3.5],
+			'typed-date-xlsx' => ['xlsx', ['typedValue' => 45356.0, 'numberFormat' => 14, 'stringValue' => '2024-03-05'], DataType::TYPE_NUMERIC, 45356.0],
+			'typed-number-csv' => ['csv', ['typedValue' => 3.5, 'numberFormat' => null, 'stringValue' => '3.5'], DataType::TYPE_STRING, '3.5'],
+			'typed-number-csv-escaped' => ['csv', ['typedValue' => -5, 'numberFormat' => null, 'stringValue' => '-5'], DataType::TYPE_STRING, "'-5"],
 		];
 	}
 
 	/**
 	 * @dataProvider dataSetCellValueType
 	 */
-	public function testSetCellValueDataType(string $fileFormat, string $value, string $expectedType, mixed $expectedValue): void {
+	public function testSetCellValueDataType(string $fileFormat, mixed $value, string $expectedType, mixed $expectedValue): void {
 		$spreadsheet = new Spreadsheet();
 		$worksheet = $spreadsheet->getActiveSheet();
 
@@ -677,6 +843,108 @@ file2.txt"
 			// assertSame guards against a numeric-looking string being silently coerced.
 			$this->assertSame($expectedValue, $cell->getValue());
 		}
+	}
+
+	public function testSetCellValueTypedNumberFormat(): void {
+		$spreadsheet = new Spreadsheet();
+		$worksheet = $spreadsheet->getActiveSheet();
+
+		TestCase::invokePrivate($this->submissionService, 'setCellValue', [$worksheet, 1, 1, ['typedValue' => 45356.0, 'numberFormat' => NumberFormat::SHORT_DATE_INDEX, 'stringValue' => '2024-03-05'], 'xlsx']);
+
+		$cell = $worksheet->getCell([1, 1]);
+		$this->assertSame(DataType::TYPE_NUMERIC, $cell->getDataType());
+		$this->assertSame(14, $cell->getStyle()->getNumberFormat()->getBuiltInFormatCode());
+		$this->assertTrue(ExcelDate::isDateTimeFormatCode($cell->getStyle()->getNumberFormat()->getFormatCode()));
+	}
+
+	public static function dataAnswerExportValue(): array {
+		return [
+			// A short answer with number validation becomes a numeric cell, even for
+			// values that the generic text check would preserve (leading zeros, …).
+			'number-short' => [['type' => 'short', 'extraSettings' => ['validationType' => 'number']], '100.45', ['typedValue' => 100.45, 'numberFormat' => null, 'stringValue' => '100.45']],
+			'number-short-leading-zero' => [['type' => 'short', 'extraSettings' => ['validationType' => 'number']], '007', ['typedValue' => 7, 'numberFormat' => null, 'stringValue' => '007']],
+			'number-short-not-numeric' => [['type' => 'short', 'extraSettings' => ['validationType' => 'number']], 'abc', 'abc'],
+			'short-without-validation' => [['type' => 'short'], '42', '42'],
+			'short-with-email-validation' => [['type' => 'short', 'extraSettings' => ['validationType' => 'email']], '42', '42'],
+			'date' => [['type' => 'date'], '2024-03-05', ['typedValue' => 45356.0, 'numberFormat' => NumberFormat::SHORT_DATE_INDEX, 'stringValue' => '2024-03-05']],
+			// Date ranges are stored as two dates joined by '; ' and stay text.
+			'date-range' => [['type' => 'date'], '2024-03-05; 2024-03-08', '2024-03-05; 2024-03-08'],
+			'invalid-date' => [['type' => 'date'], '05.03.2024', '05.03.2024'],
+			'time' => [['type' => 'time'], '17:45', ['typedValue' => 63900 / 86400, 'numberFormat' => 20, 'stringValue' => '17:45']],
+			'time-range' => [['type' => 'time'], '12:33; 12:34', '12:33; 12:34'],
+			// The deprecated datetime type is intentionally not converted.
+			'datetime-deprecated' => [['type' => 'datetime'], '2021-04-30 04:40', '2021-04-30 04:40'],
+			'long' => [['type' => 'long'], '2024-03-05', '2024-03-05'],
+			'empty-answer' => [['type' => 'date'], '', ''],
+			'null-answer' => [['type' => 'date'], null, null],
+		];
+	}
+
+	/**
+	 * @dataProvider dataAnswerExportValue
+	 */
+	public function testAnswerExportValue(array $questionParams, mixed $answer, mixed $expected): void {
+		$question = Question::fromParams($questionParams);
+		$this->assertEquals($expected, TestCase::invokePrivate($this->submissionService, 'answerExportValue', [$question, $answer]));
+	}
+
+	public function testGetSubmissionsDataXlsxTypedCells(): void {
+		$this->setUpCsvTest(
+			[
+				['id' => 1, 'type' => 'short', 'text' => 'Number', 'extraSettings' => ['validationType' => 'number']],
+				['id' => 2, 'type' => 'date', 'text' => 'Date'],
+				['id' => 3, 'type' => 'time', 'text' => 'Time'],
+			],
+			[
+				[
+					'id' => 1,
+					'userId' => 'user1',
+					'timestamp' => 123456789,
+					'answers' => [
+						['questionId' => 1, 'text' => '100.45'],
+						['questionId' => 2, 'text' => '2024-03-05'],
+						['questionId' => 3, 'text' => '17:45'],
+					]
+				]
+			],
+			'',
+			'Some nice Form Title',
+		);
+		$form = $this->formMapper->findByHash('abcdefg');
+
+		$exportFile = tempnam(sys_get_temp_dir(), 'forms-test') . '.xlsx';
+		$this->tempManager->expects($this->once())
+			->method('getTemporaryFile')
+			->willReturn($exportFile);
+
+		$this->submissionService->getSubmissionsData($form, 'xlsx');
+
+		$spreadsheet = IOFactory::load($exportFile);
+		$worksheet = $spreadsheet->getSheet(0);
+		unlink($exportFile);
+
+		// Timestamp column
+		$cell = $worksheet->getCell([4, 3]);
+		$this->assertSame(DataType::TYPE_NUMERIC, $cell->getDataType());
+		$this->assertSame(22, $cell->getStyle()->getNumberFormat()->getBuiltInFormatCode());
+		$this->assertSame(ExcelDate::dateTimeToExcel(new \DateTime('1973-11-29T22:33:09+01:00')), $cell->getValue());
+
+		// Number answer
+		$cell = $worksheet->getCell([5, 3]);
+		$this->assertSame(DataType::TYPE_NUMERIC, $cell->getDataType());
+		$this->assertSame(100.45, $cell->getValue());
+
+		// Date answer
+		$cell = $worksheet->getCell([6, 3]);
+		$this->assertSame(DataType::TYPE_NUMERIC, $cell->getDataType());
+		$this->assertSame(14, $cell->getStyle()->getNumberFormat()->getBuiltInFormatCode());
+		$this->assertSame(45356.0, $cell->getValue());
+
+		// Time answer
+		$cell = $worksheet->getCell([7, 3]);
+		$this->assertSame(DataType::TYPE_NUMERIC, $cell->getDataType());
+		$this->assertSame(20, $cell->getStyle()->getNumberFormat()->getBuiltInFormatCode());
+		$this->assertEqualsWithDelta(63900 / 86400, $cell->getValue(), 1e-9);
 	}
 
 	/**
@@ -749,16 +1017,21 @@ file2.txt"
 				return $questionEntities;
 			}));
 
-		if (!empty($questions[0]['options'])) {
-			$this->optionMapper->expects($this->once())
-				->method('findByQuestion')
-				->with($questions[0]['id'])
-				->willReturnCallback(function (int $questionId) use ($questions) {
-					$optionsEntities = array_map(fn ($option) => Option::fromParams($option), $questions[0]['options']);
+		$this->optionMapper->expects($this->any())
+			->method('findByQuestions')
+			->willReturnCallback(function (array $questionIds) use ($questions) {
+				$optionsEntities = [];
+				foreach ($questions as $question) {
+					if (!in_array($question['id'], $questionIds, true)) {
+						continue;
+					}
+					foreach ($question['options'] ?? [] as $option) {
+						$optionsEntities[] = Option::fromParams(array_merge($option, ['questionId' => $question['id']]));
+					}
+				}
 
-					return $optionsEntities;
-				});
-		}
+				return $optionsEntities;
+			});
 
 		$this->config->expects($this->once())
 			->method('getSystemValueString')
@@ -770,28 +1043,27 @@ file2.txt"
 			->with('currentUser', 'core', 'timezone', 'Europe/Berlin')
 			->willReturn('Europe/Berlin');
 
-		$user = $this->createMock(IUser::class);
-		$user->expects($this->any())
-			->method('getUID')
-			->will($this->onConsecutiveCalls('user1', 'user2'));
-		$user->expects($this->any())
-			->method('getDisplayName')
-			->will($this->onConsecutiveCalls('User 1', 'User 2'));
 		$this->userManager->expects($this->any())
-			->method('get')
+			->method('getDisplayName')
 			->willReturnMap([
-				['user1', $user],
-				['user2', $user],
+				['user1', 'User 1'],
+				['user2', 'User 2'],
 				['unknown', null]
 			]);
 
 		$this->answerMapper->expects($this->any())
-			->method('findBySubmission')
-		// Return AnswerObjects for corresponding submission
-			->will($this->returnCallback(function (int $submissionId) use ($submissions) {
-				$matchingSubmission = array_filter($submissions, fn ($submission) => $submission['id'] === $submissionId);
-
-				$answerEntities = array_map(fn ($answer) => Answer::fromParams($answer), current($matchingSubmission)['answers']);
+			->method('findBySubmissions')
+		// Return AnswerObjects for corresponding submissions
+			->will($this->returnCallback(function (array $submissionIds) use ($submissions) {
+				$answerEntities = [];
+				foreach ($submissions as $submission) {
+					if (!in_array($submission['id'], $submissionIds, true)) {
+						continue;
+					}
+					foreach ($submission['answers'] as $answer) {
+						$answerEntities[] = Answer::fromParams(array_merge($answer, ['submissionId' => $submission['id']]));
+					}
+				}
 
 				return $answerEntities;
 			}));
@@ -805,6 +1077,65 @@ file2.txt"
 	// Data for validation of Submissions
 	public static function dataValidateSubmission() {
 		return [
+			'required-without-title-is-not-shown' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => '  ', 'isRequired' => true]
+				],
+				[],
+				null,
+			],
+			'required-with-unicode-space-title-is-not-shown' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => "\u{00A0}\u{3000}\u{FEFF}", 'isRequired' => true]
+				],
+				[],
+				null,
+			],
+			'required-with-next-line-title-is-shown' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => "\u{0085}\u{180E}", 'isRequired' => true]
+				],
+				[],
+				"Question \"\u{0085}\u{180E}\" is required.",
+			],
+			'required-choice-without-options-is-not-shown' => [
+				[
+					['id' => 1, 'type' => 'multiple_unique', 'text' => 'q1', 'isRequired' => true, 'options' => []]
+				],
+				[],
+				null,
+			],
+			'required-grid-without-columns-is-not-shown' => [
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'q1', 'isRequired' => true, 'options' => [
+						['id' => 3, 'optionType' => 'row']
+					]]
+				],
+				[],
+				null,
+			],
+			'required-grid-with-rows-and-columns' => [
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'q1', 'isRequired' => true, 'options' => [
+						['id' => 3, 'optionType' => 'row'],
+						['id' => 4, 'optionType' => 'column']
+					]]
+				],
+				[],
+				'Question "q1" is required.',
+			],
+			'rating-within-configured-top' => [
+				// Questions
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'r', 'isRequired' => false, 'extraSettings' => ['questionType' => 'rating', 'optionsHighest' => 10]],
+				],
+				// Answers
+				[
+					'1' => ['7'],
+				],
+				// Expected Result
+				null,
+			],
 			'required-not-answered' => [
 				// Questions
 				[
@@ -898,6 +1229,50 @@ file2.txt"
 				// Expected Result
 				'Answer for non-existent question with ID 2.',
 			],
+			'question-id-in-other-notation' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['validationType' => 'email']]
+				],
+				[
+					'1.0' => ['not an email']
+				],
+				'Answer for non-existent question with ID 1.0.',
+			],
+			'option-id-in-other-notation' => [
+				[
+					['id' => 1, 'type' => 'multiple_unique', 'text' => 'q1', 'isRequired' => false, 'options' => [
+						['id' => 3],
+						['id' => 5]
+					]],
+				],
+				[
+					'1' => ['03']
+				],
+				'Answer "03" for question "q1" is not a valid option.',
+			],
+			'option-id-in-other-notation-with-other-answer' => [
+				[
+					['id' => 1, 'type' => 'multiple_unique', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['allowOtherAnswer' => true], 'options' => [
+						['id' => 3],
+						['id' => 5]
+					]],
+				],
+				[
+					'1' => ['05']
+				],
+				'Answer "05" for question "q1" is not a valid option.',
+			],
+			'unknown-option-with-other-answer' => [
+				[
+					['id' => 1, 'type' => 'multiple_unique', 'text' => 'q1', 'isRequired' => true, 'extraSettings' => ['allowOtherAnswer' => true], 'options' => [
+						['id' => 3]
+					]],
+				],
+				[
+					'1' => ['not an option']
+				],
+				'Answer "not an option" for question "q1" is not a valid option.',
+			],
 			'invalid-multiple-too-many-answers' => [
 				// Questions
 				[
@@ -949,6 +1324,47 @@ file2.txt"
 				// Expected Result
 				null,
 			],
+			'empty-answers-to-optional-questions' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => 'q1', 'isRequired' => false],
+					['id' => 2, 'type' => 'multiple', 'text' => 'q2', 'isRequired' => false, 'extraSettings' => ['optionsLimitMin' => 2], 'options' => [
+						['id' => 3],
+						['id' => 5],
+					]],
+				],
+				['1' => [], '2' => []],
+				null,
+			],
+			'empty-answer-to-required-question' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => 'q1', 'isRequired' => true],
+				],
+				['1' => []],
+				'Question "q1" is required.',
+			],
+			'answer-that-is-no-list' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => 'q1', 'isRequired' => false],
+				],
+				['1' => ['first' => 'text']],
+				'Invalid answer for question "q1".',
+			],
+			'answer-with-a-value-that-is-no-text' => [
+				[
+					['id' => 1, 'type' => 'short', 'text' => 'q1', 'isRequired' => false],
+				],
+				['1' => [null]],
+				'Invalid answer for question "q1".',
+			],
+			'answer-that-is-no-array' => [
+				[
+					['id' => 1, 'type' => 'multiple_unique', 'text' => 'q1', 'isRequired' => false, 'options' => [
+						['id' => 3],
+					]],
+				],
+				['1' => '3'],
+				'Invalid answer for question "q1".',
+			],
 			'invalid-short-phone' => [
 				// Questions
 				[
@@ -960,6 +1376,30 @@ file2.txt"
 				],
 				// Expected Result
 				'Invalid input for question "q1".',
+			],
+			'empty-short-email-not-required' => [
+				// Questions
+				[
+					['id' => 1, 'type' => 'short', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['validationType' => 'email']]
+				],
+				// Answers
+				[
+					'1' => ['']
+				],
+				// Expected Result
+				null,
+			],
+			'empty-short-email-required' => [
+				// Questions
+				[
+					['id' => 1, 'type' => 'short', 'text' => 'q1', 'isRequired' => true, 'extraSettings' => ['validationType' => 'email']]
+				],
+				// Answers
+				[
+					'1' => ['']
+				],
+				// Expected Result
+				'Question "q1" is required.',
 			],
 			'invalid-short-regex-not-matching' => [
 				// Questions
@@ -1175,7 +1615,85 @@ file2.txt"
 					'1' => ['6']
 				],
 				// Expected Result
-				'The answer for question "q1" must be an integer between 0 and 5.',
+				'The answer for question "q1" must be a whole number from 0 to 5, written without leading zeros or a decimal point.',
+			],
+			'boolean-linearscale-answer' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['optionsLowest' => 0]]
+				],
+				[
+					'1' => [true]
+				],
+				'The answer for question "q1" must be a whole number from 0 to 5, written without leading zeros or a decimal point.',
+			],
+			'list-linearscale-answer' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['optionsLowest' => 0]]
+				],
+				[
+					'1' => [['3']]
+				],
+				'Invalid answer for question "q1".',
+			],
+			'valid-linearscale-answers' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['optionsLowest' => 0]],
+					['id' => 2, 'type' => 'linearscale', 'text' => 'q2', 'isRequired' => false, 'extraSettings' => ['optionsLowest' => 0]],
+					['id' => 3, 'type' => 'linearscale', 'text' => 'q3', 'isRequired' => false, 'extraSettings' => ['optionsHighest' => 10]],
+					['id' => 4, 'type' => 'linearscale', 'text' => 'q4', 'isRequired' => false],
+				],
+				[
+					'1' => ['0'],
+					'2' => [0],
+					'3' => ['10'],
+					'4' => [5],
+				],
+				null,
+			],
+			'zero-linearscale-answer-below-default-lowest' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'q1', 'isRequired' => false]
+				],
+				[
+					'1' => ['0']
+				],
+				'The answer for question "q1" must be a whole number from 1 to 5, written without leading zeros or a decimal point.',
+			],
+			'leading-zero-linearscale-answer' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['optionsLowest' => 0]]
+				],
+				[
+					'1' => ['05']
+				],
+				'The answer for question "q1" must be a whole number from 0 to 5, written without leading zeros or a decimal point.',
+			],
+			'float-linearscale-answer' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'q1', 'isRequired' => false, 'extraSettings' => ['optionsLowest' => 0]]
+				],
+				[
+					'1' => [4.0]
+				],
+				'The answer for question "q1" must be a whole number from 0 to 5, written without leading zeros or a decimal point.',
+			],
+			'rating-above-configured-top' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'r', 'isRequired' => false, 'extraSettings' => ['questionType' => 'rating', 'optionsHighest' => 3]]
+				],
+				[
+					'1' => ['4']
+				],
+				'The answer for question "r" must be a whole number from 1 to 3, written without leading zeros or a decimal point.',
+			],
+			'rating-zero' => [
+				[
+					['id' => 1, 'type' => 'linearscale', 'text' => 'r', 'isRequired' => false, 'extraSettings' => ['questionType' => 'rating']]
+				],
+				[
+					'1' => ['0']
+				],
+				'The answer for question "r" must be a whole number from 1 to 5, written without leading zeros or a decimal point.',
 			],
 			'invalid-color-question' => [
 				// Questions
@@ -1320,6 +1838,46 @@ file2.txt"
 				['1' => ['10' => ['21' => '1']]],
 				'Column "21" for question "Number grid" is not a valid option.',
 			],
+			'invalid-number-grid-row-in-other-notation' => [
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'Number grid', 'isRequired' => false, 'extraSettings' => ['questionType' => Constants::ANSWER_GRID_TYPE_NUMBER], 'options' => [
+						['id' => 10, 'optionType' => 'row'],
+						['id' => 20, 'optionType' => 'column'],
+					]],
+				],
+				['1' => ['010' => ['20' => '1']]],
+				'Row "010" for question "Number grid" is not a valid option.',
+			],
+			'valid-radio-grid' => [
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'Radio grid', 'isRequired' => false, 'extraSettings' => ['questionType' => Constants::ANSWER_GRID_TYPE_RADIO], 'options' => [
+						['id' => 10, 'optionType' => 'row'],
+						['id' => 20, 'optionType' => 'column'],
+					]],
+				],
+				['1' => ['10' => '20']],
+				null,
+			],
+			'invalid-radio-grid-column-in-other-notation' => [
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'Radio grid', 'isRequired' => false, 'extraSettings' => ['questionType' => Constants::ANSWER_GRID_TYPE_RADIO], 'options' => [
+						['id' => 10, 'optionType' => 'row'],
+						['id' => 20, 'optionType' => 'column'],
+					]],
+				],
+				['1' => ['10' => '020']],
+				'Column "020" for question "Radio grid" is not a valid option.',
+			],
+			'invalid-checkbox-grid-column-in-other-notation' => [
+				[
+					['id' => 1, 'type' => 'grid', 'text' => 'Checkbox grid', 'isRequired' => false, 'extraSettings' => ['questionType' => Constants::ANSWER_GRID_TYPE_CHECKBOX], 'options' => [
+						['id' => 10, 'optionType' => 'row'],
+						['id' => 20, 'optionType' => 'column'],
+					]],
+				],
+				['1' => ['10' => ['20', '020']]],
+				'Column "020" for question "Checkbox grid" is not a valid option.',
+			],
 			'invalid-ranking-missing-option' => [
 				// Questions
 				[
@@ -1461,5 +2019,134 @@ file2.txt"
 		$this->expectExceptionMessage('File "victim.rtf" for question "File question" not exists anymore. Please delete and re-upload the file.');
 
 		$this->submissionService->validateSubmission($questions, $answers, 'alice', 7);
+	}
+
+	public static function dataJumpPaths(): array {
+		$cases = json_decode(file_get_contents(__DIR__ . '/../../fixtures/jump-paths.json'), true, 512, JSON_THROW_ON_ERROR);
+		return array_combine(array_column($cases, 'name'), array_map(static fn (array $case) => [$case['questions'], $case['answers'], $case['visible']], $cases));
+	}
+
+	/**
+	 * Runs the cases of tests/fixtures/jump-paths.json, shared with playwright/e2e/jump-paths.spec.ts
+	 */
+	#[\PHPUnit\Framework\Attributes\DataProvider('dataJumpPaths')]
+	public function testJumpPaths(array $questions, array $answers, array $visible): void {
+		$visibleIds = array_column($this->submissionService->getVisibleQuestions($questions, $answers), 'id');
+
+		$this->assertSame($visible, $visibleIds);
+	}
+
+	private static function getJumpQuestions(): array {
+		return [
+			[
+				'id' => 1,
+				'type' => Constants::ANSWER_TYPE_MULTIPLEUNIQUE,
+				'text' => 'Do you have a pet?',
+				'isRequired' => true,
+				'extraSettings' => ['goTo' => [['optionId' => 12, 'target' => 3]]],
+				'options' => [['id' => 11, 'text' => 'Yes'], ['id' => 12, 'text' => 'No']],
+			],
+			[
+				'id' => 2,
+				'type' => Constants::ANSWER_TYPE_SHORT,
+				'text' => 'Which one?',
+				'isRequired' => true,
+				'extraSettings' => [],
+			],
+			[
+				'id' => 3,
+				'type' => Constants::ANSWER_TYPE_SHORT,
+				'text' => 'Anything else?',
+				'isRequired' => false,
+				'extraSettings' => [],
+			],
+		];
+	}
+
+	public function testValidateSubmissionDoesNotRequireSkippedQuestions(): void {
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['12']], 'alice', 7);
+		$this->addToAssertionCount(1);
+	}
+
+	public function testValidateSubmissionRequiresNothingAfterAnOptionalQuestionWithJumpsLeftEmpty(): void {
+		$questions = self::getJumpQuestions();
+		$questions[0]['isRequired'] = false;
+		$questions[0]['extraSettings'] = ['goTo' => [['optionId' => 11, 'target' => 3], ['optionId' => 12, 'target' => 3]]];
+		$questions[2]['isRequired'] = true;
+
+		$this->assertSame([], $this->submissionService->validateSubmission($questions, [], 'alice', 7));
+		$this->assertSame([], $this->submissionService->validateSubmission($questions, [2 => ['Rex'], 3 => ['More']], 'alice', 7));
+	}
+
+	public function testValidateSubmissionRequiresAnUnansweredRequiredQuestionWithJumps(): void {
+		$this->expectException(\InvalidArgumentException::class);
+		$this->expectExceptionMessage('Question "Do you have a pet?" is required.');
+
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [], 'alice', 7);
+	}
+
+	public function testValidateSubmissionRequiresQuestionsOnThePath(): void {
+		$this->expectException(\InvalidArgumentException::class);
+		$this->expectExceptionMessage('Question "Which one?" is required.');
+
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['11']], 'alice', 7);
+	}
+
+	public function testValidateSubmissionRejectsAnAnswerThatIsNoListToAQuestionWithJumps(): void {
+		$this->expectException(\InvalidArgumentException::class);
+		$this->expectExceptionMessage('Invalid answer for question "Do you have a pet?".');
+
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['first' => '11']], 'alice', 7);
+	}
+
+	public function testValidateSubmissionIgnoresAnswersToSkippedQuestions(): void {
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['12'], 2 => ['Rex']], 'alice', 7);
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['12'], 2 => ['']], 'alice', 7);
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['12'], 2 => []], 'alice', 7);
+		$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['12'], 2 => [null]], 'alice', 7);
+		$this->addToAssertionCount(1);
+	}
+
+	public function testValidateSubmissionDropsAnswersToSkippedQuestions(): void {
+		$this->assertSame(
+			[1 => ['12'], 3 => ['Thanks']],
+			$this->submissionService->validateSubmission(self::getJumpQuestions(), [1 => ['12'], 2 => ['Rex'], 3 => ['Thanks']], 'alice', 7),
+		);
+	}
+
+	public function testAnswersToQuestionsTheSubmitViewDoesNotShowDoNotDecideThePath(): void {
+		$questions = self::getJumpQuestions();
+		$questions[0]['text'] = ' ';
+
+		$this->assertSame(
+			[1 => ['12'], 2 => ['Rex']],
+			$this->submissionService->validateSubmission($questions, [1 => ['12'], 2 => ['Rex']], 'alice', 7),
+		);
+		$this->expectException(\InvalidArgumentException::class);
+		$this->expectExceptionMessage('Question "Which one?" is required.');
+
+		$this->submissionService->validateSubmission($questions, [1 => ['12']], 'alice', 7);
+	}
+
+	public function testValidateSubmissionRejectsOtherAnswerWithoutText(): void {
+		$questions = self::getJumpQuestions();
+		$questions[0]['isRequired'] = false;
+		$questions[0]['extraSettings'] = ['allowOtherAnswer' => true, 'goTo' => [['other' => true, 'target' => 3]]];
+
+		$this->expectException(\InvalidArgumentException::class);
+		$this->expectExceptionMessage('The answer "Other" for question "Do you have a pet?" needs a text.');
+
+		$this->submissionService->validateSubmission($questions, [1 => [Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX]], 'alice', 7);
+	}
+
+	public function testValidateSubmissionAcceptsOtherAnswerWithoutTextWithoutJumpForOther(): void {
+		$questions = self::getJumpQuestions();
+		$questions[0]['isRequired'] = false;
+		$questions[0]['extraSettings'] = ['allowOtherAnswer' => true, 'goTo' => [['optionId' => 12, 'target' => 3]]];
+
+		$this->submissionService->validateSubmission($questions, [1 => [Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX], 2 => ['Rex']], 'alice', 7);
+		$questions[0]['extraSettings'] = ['allowOtherAnswer' => true];
+		$this->submissionService->validateSubmission($questions, [1 => [Constants::QUESTION_EXTRASETTINGS_OTHER_PREFIX], 2 => ['Rex']], 'alice', 7);
+		$this->addToAssertionCount(1);
 	}
 };
